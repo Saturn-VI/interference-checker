@@ -279,10 +279,19 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
     @app.get("/oauth/login")
     def oauth_login() -> RedirectResponse:
         oc = _oauth_config()
-        if not (oc["client_id"] and oc["redirect_uri"]):
+        missing = [
+            env_name
+            for k, env_name in (
+                ("client_id", "ONSHAPE_OAUTH_CLIENT_ID"),
+                ("client_secret", "ONSHAPE_OAUTH_CLIENT_SECRET"),
+                ("redirect_uri", "ONSHAPE_OAUTH_REDIRECT_URI"),
+            )
+            if not oc[k]
+        ]
+        if missing:
             raise HTTPException(
                 status_code=500,
-                detail="OAuth2 is not configured. Set ONSHAPE_OAUTH_CLIENT_ID, ONSHAPE_OAUTH_CLIENT_SECRET, and ONSHAPE_OAUTH_REDIRECT_URI.",
+                detail=f"OAuth2 is misconfigured. Missing env var(s): {', '.join(missing)}.",
             )
         state = secrets.token_urlsafe(24)
         _OAUTH_STATES[state] = time.time() + 600
@@ -297,11 +306,29 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
         return RedirectResponse(url=f"{oc['oauth_host']}/oauth/authorize?{params}")
 
     @app.get("/oauth/callback", response_class=HTMLResponse)
-    def oauth_callback(code: str = Query(...), state: str = Query(...)) -> HTMLResponse:
-        exp = _OAUTH_STATES.pop(state, None)
-        if exp is None or time.time() > exp:
-            raise HTTPException(status_code=400, detail="Invalid or expired OAuth2 state.")
+    def oauth_callback(
+        code: str | None = Query(default=None),
+        state: str | None = Query(default=None),
+        error: str | None = Query(default=None),
+        error_description: str | None = Query(default=None),
+    ) -> HTMLResponse:
+        if error:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Onshape OAuth error: {error} ({error_description or ''})",
+            )
+        if not code:
+            raise HTTPException(status_code=400, detail="Missing OAuth authorization code.")
+        if state is not None:
+            exp = _OAUTH_STATES.pop(state, None)
+            if exp is None or time.time() > exp:
+                raise HTTPException(status_code=400, detail="Invalid or expired OAuth2 state.")
         oc = _oauth_config()
+        if not (oc["client_id"] and oc["client_secret"] and oc["redirect_uri"]):
+            raise HTTPException(
+                status_code=500,
+                detail="Missing ONSHAPE_OAUTH_CLIENT_ID, ONSHAPE_OAUTH_CLIENT_SECRET, or ONSHAPE_OAUTH_REDIRECT_URI.",
+            )
         resp = requests.post(
             f"{oc['oauth_host']}/oauth/token",
             data={
@@ -314,7 +341,10 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
             timeout=30,
         )
         if resp.status_code != 200:
-            raise HTTPException(status_code=502, detail=f"Onshape OAuth token exchange failed: {resp.text[:300]}")
+            raise HTTPException(
+                status_code=502,
+                detail=f"Onshape OAuth token exchange failed (HTTP {resp.status_code}): {resp.text[:300]}",
+            )
         tok = resp.json()
         sid = secrets.token_urlsafe(32)
         _SESSIONS[sid] = OAuthSession(
