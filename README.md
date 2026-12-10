@@ -113,7 +113,7 @@ uv run interference-checker serve --port 8000
    - Under **Extensions → Add Extension**:
      - **Location:** `Element Right Panel`
      - **Context:** `Assembly`
-     - **Action URL:** `https://<your-host>/panel?documentId={$documentId}&workspaceId={$workspaceId}&elementId={$elementId}&wvm={$workspaceOrVersion}&wvmId={$workspaceOrVersionId}&server={$server}`
+     - **Action URL:** `https://<your-host>/panel?documentId={$documentId}&wvm={$workspaceOrVersion}&wvmId={$workspaceOrVersionId}&elementId={$elementId}`
 3. Set OAuth env vars in `.env`:
    ```bash
    ONSHAPE_OAUTH_CLIENT_ID="..."

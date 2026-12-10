@@ -147,7 +147,12 @@ def _ref_from_params(
     element_id: str | None = None,
     server: str | None = None,
 ) -> OnshapeDocumentRef:
-    base = (server or _oauth_config()["base_url"] or "https://cad.onshape.com").rstrip("/")
+    valid_server = (
+        server.strip()
+        if (server and server.strip().startswith(("http://", "https://")))
+        else ""
+    )
+    base = (valid_server or _oauth_config()["base_url"] or "https://cad.onshape.com").rstrip("/")
     if url:
         return parse_onshape_url(url, default_base_url=base)
     if not document_id or not element_id:
