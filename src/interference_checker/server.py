@@ -693,7 +693,8 @@ _PANEL_HTML = r"""<!DOCTYPE html>
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0;
+    margin: 0 auto;
+    max-width: 440px;
     padding: 10px 12px 18px;
     background: var(--bg);
     color: var(--text);
@@ -980,7 +981,9 @@ function updateJointDefaults(slot) {
   const m = matesById.get(sel.value);
   if (!m) return;
   const isPris = m.kind === "prismatic";
-  document.getElementById(slot === 1 ? "j1UnitHint" : "j2UnitHint").textContent = `Unit: ${isPris ? "in" : "deg"} (${m.mate_type})`;
+  const unit = isPris ? "in" : "deg";
+  const curTxt = m.value !== null ? ` · CAD pos: ${m.value} ${unit}` : "";
+  document.getElementById(slot === 1 ? "j1UnitHint" : "j2UnitHint").textContent = `Unit: ${unit}${curTxt}`;
   if (isPris) {
     document.getElementById(slot === 1 ? "q1Min" : "q2Min").value = "0";
     document.getElementById(slot === 1 ? "q1Max" : "q2Max").value = "30";
@@ -1014,9 +1017,8 @@ async function inspectAssembly() {
 
     for (const m of data.movable_mates) {
       matesById.set(m.id, m);
-      const valTxt = m.value !== null ? ` = ${m.value} ${m.unit}` : "";
-      const opt1 = new Option(`${m.label}${valTxt}`, m.id);
-      const opt2 = new Option(`${m.label}${valTxt}`, m.id);
+      const opt1 = new Option(m.label, m.id);
+      const opt2 = new Option(m.label, m.id);
       j1Sel.add(opt1);
       j2Sel.add(opt2);
     }
