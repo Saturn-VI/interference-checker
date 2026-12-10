@@ -1,0 +1,65 @@
+# Interference Checker configuration (Onshape Assembly API mode)
+# Copy this file to config.yaml and fill in your Onshape assembly URL.
+# Set ONSHAPE_ACCESS_KEY and ONSHAPE_SECRET_KEY in your environment or a .env file.
+source: onshape
+
+units:
+  x: in          # Elevator linear travel units: m, cm, mm, in, ft
+  theta: deg     # Arm angle units: deg, rad
+  clearance: in  # Clearance / safety margin output units
+
+onshape:
+  url: "https://cad.onshape.com/documents/<DID>/w/<WID>/e/<EID>"
+  configuration: null
+  elevator_mate: ""   # Name of your Slider mate (leave blank to auto-detect)
+  arm_mate: ""        # Name of your Revolute mate (leave blank to auto-detect)
+  include_hidden: false
+  include_standard_content: false
+  cache_dir: ".onshape_cache"
+  stl_angle_tolerance: 0.1
+  stl_chord_tolerance: 0.002
+  # Optional explicit part/subassembly name patterns to override mate-graph grouping:
+  static_patterns: []
+  elevator_patterns: []
+  arm_patterns: []
+
+kinematics:
+  # Auto-extracted from Onshape mates when null; override in meters if needed:
+  elevator_axis: null
+  arm_pivot: null
+  arm_axis: null
+  initial_x: null
+  initial_theta: null
+  invert_x: false
+  invert_theta: false
+
+sweep:
+  x_min: 0.0
+  x_max: 36.0
+  x_steps: 37
+  theta_min: -90.0
+  theta_max: 180.0
+  theta_steps: 91
+
+collision:
+  check_arm_vs_static: true
+  check_arm_vs_elevator: true
+  check_elevator_vs_static: false
+  compute_clearance: true
+  clearance_margin: 0.25
+  ignore_parts:
+    - "*Bearing*"
+    - "*Bolt*"
+    - "*Screw*"
+    - "*Washer*"
+    - "*Nut*"
+  ignore_pairs: []
+  ignore_always_colliding_pairs: false
+
+output:
+  directory: "output"
+  prefix: "collision_map"
+  write_png: true
+  write_html: true
+  write_csv: true
+  write_json: true

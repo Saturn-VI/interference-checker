@@ -1,0 +1,63 @@
+source: onshape
+
+units:
+  x: in
+  theta: deg
+  clearance: in
+
+onshape:
+  url: "https://cad.onshape.com/documents/e0599727569c5dcf9c2fd898/w/2dbdb08796c030bb072b8fec/e/cb5577ac76efc14b175bb414"
+  elevator_mate: "ELEVATOR SLIDER"
+  arm_mate: "Revolute 1"
+  include_hidden: false
+  include_standard_content: false
+  cache_dir: ".onshape_cache"
+  stl_angle_tolerance: 0.15
+  stl_chord_tolerance: 0.003
+
+kinematics:
+  # Auto-extracted from Onshape mates; invert_x flips ELEVATOR SLIDER (-Z) so +x = UP (+Z)
+  # regardless of where the elevator is currently dragged in the Onshape workspace.
+  elevator_axis: null
+  initial_x: null
+  arm_pivot: null
+  arm_axis: null
+  initial_theta: null
+  invert_x: true
+  invert_theta: false
+
+sweep:
+  x_min: 0.0
+  x_max: 30.0
+  x_steps: 151
+  theta_min: -180.0
+  theta_max: 180.0
+  theta_steps: 361
+
+collision:
+  check_arm_vs_static: true
+  check_arm_vs_elevator: true
+  check_elevator_vs_static: false
+  compute_clearance: true
+  clearance_margin: 0.25
+  ignore_parts:
+    - "*CORAL (GE-25500)*"
+    - "*MAXSpline*"
+    - "*Maxspline*"
+    - "*Bearing*"
+    - "*Bolt*"
+    - "*Screw*"
+    - "*Washer*"
+    - "*Nut*"
+    - "*Rivet*"
+  ignore_pairs: []
+  # Auto-exclude any constant 100%-colliding joint press-fit pairs (reported in summary)
+  ignore_always_colliding_pairs: true
+
+output:
+  directory: "output/onshape_test"
+  prefix: "robot_collision_map"
+  write_png: true
+  write_html: true
+  write_csv: true
+  write_json: true

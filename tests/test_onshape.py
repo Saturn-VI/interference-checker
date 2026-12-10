@@ -1,0 +1,271 @@
+"""Tests for Onshape URL parsing, assembly graph grouping, mate extraction, and mesh caching."""
+
+from pathlib import Path
+import io
+import math
+import numpy as np
+import pytest
+import trimesh
+
+from interference_checker.config import AppConfig
+from interference_checker.onshape import (
+    inspect_onshape_assembly,
+    load_onshape_model,
+    parse_onshape_url,
+)
+
+
+def _identity_flat(tx: float = 0.0, ty: float = 0.0, tz: float = 0.0) -> list[float]:
+    m = np.eye(4)
+    m[:3, 3] = [tx, ty, tz]
+    return m.reshape(-1).tolist()
+
+
+def _box_stl_bytes(extents=(0.1, 0.1, 0.1)) -> bytes:
+    mesh = trimesh.creation.box(extents=extents)
+    buf = io.BytesIO()
+    mesh.export(buf, file_type="stl")
+    return buf.getvalue()
+
+
+class _FakeOnshapeClient:
+    def __init__(self, assembly_json: dict, mate_values: list[dict]) -> None:
+        self._asm = assembly_json
+        self._mv = mate_values
+        self.stl_downloads = 0
+
+    def get_assembly_definition(self, ref, *, configuration=None, include_non_solids=False):
+        return self._asm
+
+    def get_mate_values(self, ref, *, configuration=None):
+        return self._mv
+
+    def download_part_stl(self, **kwargs) -> bytes:
+        self.stl_downloads += 1
+        return _box_stl_bytes()
+
+
+def _sample_assembly_payload() -> tuple[dict, list[dict]]:
+    # Root has:
+    # - Chassis Subassembly (inst_chassis) with 2 parts: frame + bumper
+    # - Elevator Carriage part (inst_elev)
+    # - Arm Tube part (inst_arm) + Arm Claw part (inst_claw) fastened to inst_arm
+    # Mates:
+    # - Slider ("Elevator Slider") between inst_elev and [inst_chassis, p_frame]
+    # - Revolute ("Arm Pivot") between inst_arm and inst_elev
+    # - Fastened ("Claw Mount") between inst_claw and inst_arm
+    asm = {
+        "rootAssembly": {
+            "documentId": "doc1",
+            "documentMicroversion": "mv1",
+            "elementId": "asm1",
+            "instances": [
+                {
+                    "id": "inst_chassis",
+                    "name": "Chassis Subassembly <1>",
+                    "type": "Assembly",
+                    "documentId": "doc1",
+                    "documentMicroversion": "mv1",
+                    "elementId": "sub_chassis",
+                },
+                {
+                    "id": "inst_elev",
+                    "name": "Elevator Carriage <1>",
+                    "type": "Part",
+                    "documentId": "doc1",
+                    "documentMicroversion": "mv1",
+                    "elementId": "ps1",
+                    "partId": "P_ELEV",
+                },
+                {
+                    "id": "inst_arm",
+                    "name": "Arm Tube <1>",
+                    "type": "Part",
+                    "documentId": "doc1",
+                    "documentMicroversion": "mv1",
+                    "elementId": "ps1",
+                    "partId": "P_ARM",
+                },
+                {
+                    "id": "inst_claw",
+                    "name": "Arm Claw <1>",
+                    "type": "Part",
+                    "documentId": "doc1",
+                    "documentMicroversion": "mv1",
+                    "elementId": "ps1",
+                    "partId": "P_ARM",  # Same partId as arm tube to test deduplication!
+                },
+            ],
+            "occurrences": [
+                {"path": ["inst_chassis"], "transform": _identity_flat(0, 0, 0), "fixed": True},
+                {"path": ["inst_chassis", "p_frame"], "transform": _identity_flat(0, 0, 0.1), "fixed": True},
+                {"path": ["inst_chassis", "p_bumper"], "transform": _identity_flat(0.4, 0, 0.1), "fixed": False},
+                {"path": ["inst_elev"], "transform": _identity_flat(0.05, 0, 0.30), "fixed": False},
+                {"path": ["inst_arm"], "transform": _identity_flat(0.30, 0, 0.30), "fixed": False},
+                {"path": ["inst_claw"], "transform": _identity_flat(0.55, 0, 0.30), "fixed": False},
+            ],
+            "features": [
+                {
+                    "id": "m_slider",
+                    "featureType": "mate",
+                    "suppressed": False,
+                    "featureData": {
+                        "name": "Elevator Slider",
+                        "mateType": "SLIDER",
+                        "matedEntities": [
+                            {
+                                "matedOccurrence": ["inst_elev"],
+                                "matedCS": {
+                                    "origin": [0.0, 0.0, 0.0],
+                                    "xAxis": [1.0, 0.0, 0.0],
+                                    "yAxis": [0.0, 1.0, 0.0],
+                                    "zAxis": [0.0, 0.0, 1.0],
+                                },
+                            },
+                            {
+                                "matedOccurrence": ["inst_chassis", "p_frame"],
+                                "matedCS": {
+                                    "origin": [0.0, 0.0, 0.0],
+                                    "xAxis": [1.0, 0.0, 0.0],
+                                    "yAxis": [0.0, 1.0, 0.0],
+                                    "zAxis": [0.0, 0.0, 1.0],
+                                },
+                            },
+                        ],
+                    },
+                },
+                {
+                    "id": "m_rev",
+                    "featureType": "mate",
+                    "suppressed": False,
+                    "featureData": {
+                        "name": "Arm Pivot",
+                        "mateType": "REVOLUTE",
+                        "matedEntities": [
+                            {
+                                "matedOccurrence": ["inst_arm"],
+                                "matedCS": {
+                                    "origin": [-0.20, 0.0, 0.0],
+                                    "xAxis": [1.0, 0.0, 0.0],
+                                    "yAxis": [0.0, 0.0, 1.0],
+                                    "zAxis": [0.0, -1.0, 0.0],
+                                },
+                            },
+                            {
+                                "matedOccurrence": ["inst_elev"],
+                                "matedCS": {
+                                    "origin": [0.05, 0.0, 0.0],
+                                    "xAxis": [1.0, 0.0, 0.0],
+                                    "yAxis": [0.0, 0.0, 1.0],
+                                    "zAxis": [0.0, -1.0, 0.0],
+                                },
+                            },
+                        ],
+                    },
+                },
+                {
+                    "id": "m_fast",
+                    "featureType": "mate",
+                    "suppressed": False,
+                    "featureData": {
+                        "name": "Claw Mount",
+                        "mateType": "FASTENED",
+                        "matedEntities": [
+                            {"matedOccurrence": ["inst_claw"]},
+                            {"matedOccurrence": ["inst_arm"]},
+                        ],
+                    },
+                },
+            ],
+        },
+        "subAssemblies": [
+            {
+                "documentId": "doc1",
+                "documentMicroversion": "mv1",
+                "elementId": "sub_chassis",
+                "instances": [
+                    {
+                        "id": "p_frame",
+                        "name": "Frame <1>",
+                        "type": "Part",
+                        "documentId": "doc1",
+                        "documentMicroversion": "mv1",
+                        "elementId": "ps_ch",
+                        "partId": "P_FRAME",
+                    },
+                    {
+                        "id": "p_bumper",
+                        "name": "Front Bumper <1>",
+                        "type": "Part",
+                        "documentId": "doc1",
+                        "documentMicroversion": "mv1",
+                        "elementId": "ps_ch",
+                        "partId": "P_BUMPER",
+                    },
+                ],
+                "features": [],
+            }
+        ],
+        "parts": [
+            {"documentId": "doc1", "elementId": "ps_ch", "partId": "P_FRAME", "bodyType": "solid"},
+            {"documentId": "doc1", "elementId": "ps_ch", "partId": "P_BUMPER", "bodyType": "solid"},
+            {"documentId": "doc1", "elementId": "ps1", "partId": "P_ELEV", "bodyType": "solid"},
+            {"documentId": "doc1", "elementId": "ps1", "partId": "P_ARM", "bodyType": "solid"},
+        ],
+    }
+    mate_values = [
+        {"mateId": "m_slider", "mateName": "Elevator Slider", "translationZ": 0.15},
+        {"mateId": "m_rev", "mateName": "Arm Pivot", "rotationZ": math.radians(20.0)},
+    ]
+    return asm, mate_values
+
+
+def test_parse_onshape_url() -> None:
+    ref = parse_onshape_url(
+        "https://cad.onshape.com/documents/abcdef0123456789abcdef01/w/111122223333444455556666/e/999988887777666655554444"
+    )
+    assert ref.base_url == "https://cad.onshape.com"
+    assert ref.did == "abcdef0123456789abcdef01"
+    assert ref.wvm == "w"
+    assert ref.wvmid == "111122223333444455556666"
+    assert ref.eid == "999988887777666655554444"
+
+    with pytest.raises(ValueError):
+        parse_onshape_url("https://example.com/not-onshape")
+
+
+def test_inspect_and_load_onshape_assembly(tmp_path: Path) -> None:
+    asm, mvs = _sample_assembly_payload()
+    client = _FakeOnshapeClient(asm, mvs)
+
+    cfg = AppConfig(source="onshape")
+    cfg.onshape.url = "https://cad.onshape.com/documents/a1b2/w/c3d4/e/e5f6"
+    cfg.onshape.cache_dir = str(tmp_path / "cache")
+
+    insp = inspect_onshape_assembly(cfg, client=client)
+    assert insp.elevator_mate is not None and insp.elevator_mate.name == "Elevator Slider"
+    assert insp.arm_mate is not None and insp.arm_mate.name == "Arm Pivot"
+    assert insp.kinematics is not None
+    assert np.allclose(insp.kinematics.elevator_axis, [0.0, 0.0, 1.0])
+    # Arm pivot = inst_elev transform (0.05, 0, 0.30) + matedCS origin (0.05, 0, 0) = (0.10, 0, 0.30)
+    assert np.allclose(insp.kinematics.arm_pivot, [0.10, 0.0, 0.30])
+    assert np.allclose(insp.kinematics.arm_axis, [0.0, -1.0, 0.0])
+    assert np.isclose(insp.kinematics.initial_x_m, 0.15)
+    assert np.isclose(insp.kinematics.initial_theta_rad, math.radians(20.0))
+
+    groups = {occ.full_name: occ.group for occ in insp.occurrences}
+    assert groups["Chassis Subassembly <1> / Frame <1>"] == "static"
+    assert groups["Chassis Subassembly <1> / Front Bumper <1>"] == "static"
+    assert groups["Elevator Carriage <1>"] == "elevator"
+    assert groups["Arm Tube <1>"] == "arm"
+    assert groups["Arm Claw <1>"] == "arm"
+
+    # First load downloads 4 unique parts (P_ARM shared by 2 occurrences -> deduplicated!)
+    model1, _ = load_onshape_model(cfg, client=client)
+    assert len(model1.parts) == 5
+    assert client.stl_downloads == 4
+
+    # Second load hits disk cache -> 0 new downloads!
+    model2, _ = load_onshape_model(cfg, client=client)
+    assert len(model2.parts) == 5
+    assert client.stl_downloads == 4

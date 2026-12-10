@@ -1,0 +1,2128 @@
+"""Outputs: PNG collision/clearance heatmap, interactive HTML explorer + 3D WebGL visualizer, CSV, and JSON."""
+
+from __future__ import annotations
+
+import base64
+import csv
+import json
+import math
+from fnmatch import fnmatch
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
+from matplotlib.patches import Patch
+import numpy as np
+
+from .collision import GroupName, RobotModel, SweepResult
+from .config import UnitsConfig, angle_to_radians, length_to_meters, meters_to_length, radians_to_angle
+
+
+def _compute_safe_theta_intervals(
+    x_vals: np.ndarray,
+    theta_vals: np.ndarray,
+    unsafe_grid: np.ndarray,
+) -> list[dict[str, Any]]:
+    """For each elevator height x, compute contiguous safe theta intervals."""
+    rows: list[dict[str, Any]] = []
+    for ix, x in enumerate(x_vals):
+        safe_mask = ~unsafe_grid[ix]
+        intervals: list[list[float]] = []
+        start_idx: int | None = None
+        for it, is_safe in enumerate(safe_mask):
+            if is_safe and start_idx is None:
+                start_idx = it
+            elif not is_safe and start_idx is not None:
+                intervals.append([float(theta_vals[start_idx]), float(theta_vals[it - 1])])
+                start_idx = None
+        if start_idx is not None:
+            intervals.append([float(theta_vals[start_idx]), float(theta_vals[-1])])
+        rows.append({"x": float(x), "safe_theta_intervals": intervals})
+    return rows
+
+
+def _convert_result_to_user_units(
+    result: SweepResult, units: UnitsConfig
+) -> dict[str, Any]:
+    xs = np.array([meters_to_length(v, units.x) for v in result.x_values_m], dtype=np.float64)
+    thetas = np.array(
+        [radians_to_angle(v, units.theta) for v in result.theta_values_rad],
+        dtype=np.float64,
+    )
+    clearance = (
+        np.where(
+            np.isnan(result.clearance_grid_m),
+            np.nan,
+            result.clearance_grid_m * meters_to_length(1.0, units.clearance),
+        )
+        if result.clearance_grid_m is not None
+        else None
+    )
+    margin = meters_to_length(result.clearance_margin_m, units.clearance)
+    return {
+        "xs": xs,
+        "thetas": thetas,
+        "clearance": clearance,
+        "margin": margin,
+    }
+
+
+def _cluster_decimate(
+    verts: np.ndarray, faces: np.ndarray, voxel: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fast pure-NumPy Rossignac-Borrel grid vertex clustering preserving concave silhouettes."""
+    if len(faces) == 0 or len(verts) == 0:
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
+    q = np.floor(verts / voxel).astype(np.int64)
+    uniq, inv = np.unique(q, axis=0, return_inverse=True)
+    counts = np.bincount(inv)
+    new_v = np.zeros((len(uniq), 3), dtype=np.float64)
+    np.add.at(new_v, inv, verts)
+    new_v /= counts[:, None]
+
+    nf = inv[faces]
+    keep = (nf[:, 0] != nf[:, 1]) & (nf[:, 1] != nf[:, 2]) & (nf[:, 2] != nf[:, 0])
+    nf = nf[keep]
+    if len(nf) == 0:
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
+    s = np.sort(nf, axis=1)
+    _, uidx = np.unique(s, axis=0, return_index=True)
+    nf = nf[uidx]
+    return new_v.astype(np.float32), nf.astype(np.int32)
+
+
+def _matches_ignore(name: str, patterns: list[str]) -> bool:
+    low = name.lower()
+    for pat in patterns:
+        p = pat.lower()
+        if fnmatch(low, p) or p in low:
+            return True
+    return False
+
+
+def build_visualizer_payload(
+    model: RobotModel,
+    units: UnitsConfig,
+    *,
+    ignore_parts: list[str] | None = None,
+) -> dict[str, Any]:
+    """Pack decimated 3D robot geometry + kinematics into a compact JSON/base64 payload for WebGL."""
+    ign = list(ignore_parts or [])
+    voxel_by_group: dict[GroupName, float] = {
+        "static": 0.018,
+        "elevator": 0.014,
+        "arm": 0.010,
+    }
+
+    groups_out: dict[str, Any] = {}
+    all_mins: list[np.ndarray] = []
+    all_maxs: list[np.ndarray] = []
+
+    used_names: set[str] = set()
+    parts_by_group: dict[GroupName, list[tuple[str, Any]]] = {
+        "static": [],
+        "elevator": [],
+        "arm": [],
+    }
+    for part in model.parts:
+        if len(part.mesh.faces) == 0 or len(part.mesh.vertices) == 0:
+            continue
+        if ign and _matches_ignore(part.name, ign):
+            continue
+        uname = part.name
+        suf = 2
+        while uname in used_names:
+            uname = f"{part.name} #{suf}"
+            suf += 1
+        used_names.add(uname)
+        parts_by_group[part.group].append((uname, part.mesh))
+
+    for group in ("static", "elevator", "arm"):
+        vox = voxel_by_group[group]
+        v_chunks: list[np.ndarray] = []
+        f_chunks: list[np.ndarray] = []
+        part_spans: list[list[Any]] = []  # [name, first_tri, tri_count]
+        v_offset = 0
+        f_offset = 0
+
+        for uname, mesh in parts_by_group[group]:
+            verts = np.asarray(mesh.vertices, dtype=np.float32)
+            faces = np.asarray(mesh.faces, dtype=np.int32)
+            if len(faces) > 80:
+                verts, faces = _cluster_decimate(verts, faces, vox)
+            if len(faces) == 0 or len(verts) == 0:
+                continue
+            v_chunks.append(verts)
+            f_chunks.append(faces + v_offset)
+            part_spans.append([uname, f_offset, int(len(faces))])
+            v_offset += len(verts)
+            f_offset += len(faces)
+
+        if not v_chunks:
+            groups_out[group] = {
+                "v_count": 0,
+                "f_count": 0,
+                "bbox_min": [0.0, 0.0, 0.0],
+                "bbox_max": [0.0, 0.0, 0.0],
+                "v_b64": "",
+                "f_b64": "",
+                "index_type": "u16",
+                "parts": [],
+            }
+            continue
+
+        all_v = np.vstack(v_chunks)
+        all_f = np.vstack(f_chunks)
+        bmin = all_v.min(axis=0).astype(np.float64)
+        bmax = all_v.max(axis=0).astype(np.float64)
+        all_mins.append(bmin)
+        all_maxs.append(bmax)
+
+        span = np.maximum(bmax - bmin, 1e-6)
+        q_v = np.clip(np.round(((all_v - bmin) / span) * 65535.0), 0, 65535).astype("<u2")
+
+        if len(all_v) <= 65535:
+            idx_arr = all_f.astype("<u2")
+            idx_type = "u16"
+        else:
+            idx_arr = all_f.astype("<u4")
+            idx_type = "u32"
+
+        groups_out[group] = {
+            "v_count": int(len(all_v)),
+            "f_count": int(len(all_f)),
+            "bbox_min": [round(float(c), 5) for c in bmin],
+            "bbox_max": [round(float(c), 5) for c in bmax],
+            "v_b64": base64.b64encode(q_v.tobytes()).decode("ascii"),
+            "f_b64": base64.b64encode(idx_arr.tobytes()).decode("ascii"),
+            "index_type": idx_type,
+            "parts": part_spans,
+        }
+
+    if all_mins:
+        scene_min = np.min(np.vstack(all_mins), axis=0)
+        scene_max = np.max(np.vstack(all_maxs), axis=0)
+    else:
+        scene_min = np.array([-0.5, -0.5, 0.0])
+        scene_max = np.array([0.5, 0.5, 1.0])
+
+    kin = model.kinematics
+    return {
+        "scene_min": [round(float(c), 5) for c in scene_min],
+        "scene_max": [round(float(c), 5) for c in scene_max],
+        "kinematics": {
+            "elevator_axis": [round(float(c), 6) for c in kin.elevator_axis],
+            "arm_pivot": [round(float(c), 6) for c in kin.arm_pivot],
+            "arm_axis": [round(float(c), 6) for c in kin.arm_axis],
+            "initial_x_m": round(float(kin.initial_x_m), 6),
+            "initial_theta_rad": round(float(kin.initial_theta_rad), 6),
+            "invert_x": bool(kin.invert_x),
+            "invert_theta": bool(kin.invert_theta),
+            "x_to_m": length_to_meters(1.0, units.x),
+            "theta_to_rad": angle_to_radians(1.0, units.theta),
+        },
+        "groups": groups_out,
+    }
+
+
+def write_csv(result: SweepResult, units: UnitsConfig, path: str | Path) -> Path:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    conv = _convert_result_to_user_units(result, units)
+    xs, thetas, clearance = conv["xs"], conv["thetas"], conv["clearance"]
+
+    with out.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                f"x ({units.x})",
+                f"theta ({units.theta})",
+                "colliding",
+                "margin_violation",
+                f"clearance ({units.clearance})",
+                "colliding_pairs",
+                "closest_pair",
+            ]
+        )
+        for ix, x_val in enumerate(xs):
+            for it, th_val in enumerate(thetas):
+                col = bool(result.collision_grid[ix, it])
+                mviol = bool(result.margin_violation_grid[ix, it])
+                clr_str = ""
+                if clearance is not None and not math.isnan(float(clearance[ix, it])):
+                    clr_str = f"{float(clearance[ix, it]):.5f}"
+                pairs_str = "; ".join(
+                    f"{a} <-> {b}" for a, b in result.colliding_pairs_grid[ix][it]
+                )
+                closest_str = ""
+                if (
+                    result.closest_pair_grid is not None
+                    and result.closest_pair_grid[ix][it] is not None
+                ):
+                    ca, cb = result.closest_pair_grid[ix][it]  # type: ignore[misc]
+                    closest_str = f"{ca} <-> {cb}"
+                writer.writerow(
+                    [
+                        f"{x_val:.5f}",
+                        f"{th_val:.5f}",
+                        int(col),
+                        int(mviol),
+                        clr_str,
+                        pairs_str,
+                        closest_str,
+                    ]
+                )
+    return out
+
+
+def build_json_payload(result: SweepResult, units: UnitsConfig) -> dict[str, Any]:
+    conv = _convert_result_to_user_units(result, units)
+    xs, thetas, clearance, margin = (
+        conv["xs"],
+        conv["thetas"],
+        conv["clearance"],
+        conv["margin"],
+    )
+
+    unsafe = result.collision_grid | result.margin_violation_grid
+
+    clearance_list: list[list[float | None]] | None = None
+    if clearance is not None:
+        clearance_list = [
+            [None if math.isnan(float(v)) else round(float(v), 5) for v in row]
+            for row in clearance
+        ]
+
+    pair_to_id: dict[str, int] = {}
+    pair_labels: list[str] = []
+
+    def _intern(pair: tuple[str, str]) -> int:
+        label = f"{pair[0]} <-> {pair[1]}"
+        idx = pair_to_id.get(label)
+        if idx is None:
+            idx = len(pair_labels)
+            pair_to_id[label] = idx
+            pair_labels.append(label)
+        return idx
+
+    colliding_pair_ids: list[list[list[int]]] = [
+        [
+            [_intern(p) for p in result.colliding_pairs_grid[ix][it]]
+            for it in range(len(thetas))
+        ]
+        for ix in range(len(xs))
+    ]
+    closest_pair_ids: list[list[int | None]] | None = None
+    if result.closest_pair_grid is not None:
+        closest_pair_ids = [
+            [
+                _intern(result.closest_pair_grid[ix][it])
+                if result.closest_pair_grid[ix][it] is not None
+                else None
+                for it in range(len(thetas))
+            ]
+            for ix in range(len(xs))
+        ]
+
+    top_pairs = [
+        {
+            "pair": f"{a} <-> {b}",
+            "pair_id": _intern((a, b)),
+            "count": int(cnt),
+            "fraction": round(cnt / max(1, result.total_poses), 4),
+        }
+        for (a, b), cnt in result.pair_collision_counts.items()
+    ]
+
+    return {
+        "units": {
+            "x": units.x,
+            "theta": units.theta,
+            "clearance": units.clearance,
+        },
+        "summary": {
+            "total_poses": result.total_poses,
+            "colliding_poses": result.colliding_poses,
+            "margin_violating_poses": result.margin_violating_poses,
+            "safe_poses": result.safe_poses,
+            "clearance_margin": round(margin, 5),
+            "elapsed_seconds": round(result.elapsed_seconds, 3),
+            "ignored_always_colliding_pairs": [
+                f"{a} <-> {b}" for a, b in result.ignored_always_colliding_pairs
+            ],
+        },
+        "x_values": [round(float(v), 5) for v in xs],
+        "theta_values": [round(float(v), 5) for v in thetas],
+        "collision_grid": result.collision_grid.astype(int).tolist(),
+        "margin_violation_grid": result.margin_violation_grid.astype(int).tolist(),
+        "clearance_grid": clearance_list,
+        "pair_labels": pair_labels,
+        "colliding_pair_ids": colliding_pair_ids,
+        "closest_pair_ids": closest_pair_ids,
+        "top_colliding_pairs": top_pairs,
+        "safe_theta_intervals_by_x": _compute_safe_theta_intervals(xs, thetas, unsafe),
+    }
+
+
+def write_json(result: SweepResult, units: UnitsConfig, path: str | Path) -> Path:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload = build_json_payload(result, units)
+    out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return out
+
+
+def write_png(result: SweepResult, units: UnitsConfig, path: str | Path) -> Path:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    conv = _convert_result_to_user_units(result, units)
+    xs, thetas, clearance, margin = (
+        conv["xs"],
+        conv["thetas"],
+        conv["clearance"],
+        conv["margin"],
+    )
+
+    fig, ax = plt.subplots(figsize=(10.5, 6.5), dpi=160)
+
+    def _edges(arr: np.ndarray) -> np.ndarray:
+        if len(arr) == 1:
+            return np.array([arr[0] - 0.5, arr[0] + 0.5])
+        mids = 0.5 * (arr[:-1] + arr[1:])
+        first = arr[0] - 0.5 * (arr[1] - arr[0])
+        last = arr[-1] + 0.5 * (arr[-1] - arr[-2])
+        return np.concatenate([[first], mids, [last]])
+
+    th_edges = _edges(thetas)
+    x_edges = _edges(xs)
+
+    legend_handles: list[Patch] = []
+
+    if clearance is not None and not np.all(np.isnan(clearance)):
+        safe_clr = np.ma.masked_where(
+            result.collision_grid | result.margin_violation_grid | np.isnan(clearance),
+            clearance,
+        )
+        cmap = plt.get_cmap("viridis").with_extremes(bad=(0.0, 0.0, 0.0, 0.0))
+
+        vmax = (
+            float(np.nanpercentile(clearance[~result.collision_grid], 95))
+            if np.any(~result.collision_grid)
+            else 1.0
+        )
+        vmax = max(vmax, margin + 1e-3, 1e-3)
+        mesh = ax.pcolormesh(
+            th_edges,
+            x_edges,
+            safe_clr,
+            cmap=cmap,
+            vmin=max(0.0, margin),
+            vmax=vmax,
+            shading="flat",
+        )
+        cbar = fig.colorbar(mesh, ax=ax, pad=0.02)
+        cbar.set_label(f"Minimum Clearance ({units.clearance})", fontsize=10)
+
+        if np.any(result.margin_violation_grid):
+            m_overlay = np.ma.masked_where(
+                ~result.margin_violation_grid,
+                np.ones_like(xs[:, None] + thetas[None, :]),
+            )
+            ax.pcolormesh(
+                th_edges,
+                x_edges,
+                m_overlay,
+                cmap=ListedColormap(["#f59e0b"]),
+                shading="flat",
+            )
+            legend_handles.append(
+                Patch(
+                    facecolor="#f59e0b",
+                    label=f"Within margin (< {margin:.3g} {units.clearance})",
+                )
+            )
+
+        if np.any(result.collision_grid):
+            c_overlay = np.ma.masked_where(
+                ~result.collision_grid,
+                np.ones_like(xs[:, None] + thetas[None, :]),
+            )
+            ax.pcolormesh(
+                th_edges,
+                x_edges,
+                c_overlay,
+                cmap=ListedColormap(["#dc2626"]),
+                shading="flat",
+            )
+            legend_handles.append(Patch(facecolor="#dc2626", label="Collision"))
+    else:
+        binary = result.collision_grid.astype(int)
+        ax.pcolormesh(
+            th_edges,
+            x_edges,
+            binary,
+            cmap=ListedColormap(["#10b981", "#dc2626"]),
+            vmin=0,
+            vmax=1,
+            shading="flat",
+        )
+        legend_handles = [
+            Patch(facecolor="#10b981", label="Safe"),
+            Patch(facecolor="#dc2626", label="Collision"),
+        ]
+
+    if (
+        np.any(result.collision_grid)
+        and np.any(~result.collision_grid)
+        and len(xs) >= 2
+        and len(thetas) >= 2
+    ):
+        ax.contour(
+            thetas,
+            xs,
+            result.collision_grid.astype(float),
+            levels=[0.5],
+            colors=["#7f1d1d"],
+            linewidths=1.2,
+        )
+
+    ax.set_xlabel(f"Arm Angle θ ({units.theta})", fontsize=11, fontweight="bold")
+    ax.set_ylabel(f"Elevator Height x ({units.x})", fontsize=11, fontweight="bold")
+    pct_safe = 100.0 * result.safe_poses / max(1, result.total_poses)
+    pct_col = 100.0 * result.colliding_poses / max(1, result.total_poses)
+    ax.set_title(
+        f"Elevator–Arm Collision Map  |  Safe: {pct_safe:.1f}%  •  Colliding: {pct_col:.1f}%  ({len(xs)}×{len(thetas)} grid)",
+        fontsize=12,
+        fontweight="bold",
+        pad=12,
+    )
+    ax.grid(True, linestyle=":", linewidth=0.5, alpha=0.4, color="#1f2937")
+    if legend_handles:
+        ax.legend(handles=legend_handles, loc="upper right", framealpha=0.92, fontsize=9)
+
+    fig.tight_layout()
+    fig.savefig(out, dpi=160)
+    plt.close(fig)
+    return out
+
+
+_HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Elevator–Arm (x, θ) Collision Map & 3D Visualizer</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --danger: #ef4444;
+    --warn: #f59e0b;
+    --ok: #10b981;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header {
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  header h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  .stats { display: flex; gap: 16px; font-size: 13px; color: var(--muted); flex-wrap: wrap; }
+  .stats strong { color: var(--text); }
+  .main-grid {
+    display: grid;
+    grid-template-columns: minmax(460px, 1.15fr) minmax(380px, 0.85fr);
+    gap: 16px;
+    padding: 16px 20px;
+    max-width: 1750px;
+    margin: 0 auto;
+  }
+  .bottom-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+    padding: 0 20px 20px;
+    max-width: 1750px;
+    margin: 0 auto;
+  }
+  @media (max-width: 1100px) {
+    .main-grid { grid-template-columns: 1fr; }
+    .bottom-grid { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+  }
+  .canvas-wrap {
+    position: relative;
+    width: 100%;
+    overflow: hidden;
+  }
+  #mapCanvas {
+    width: 100%;
+    height: auto;
+    display: block;
+    border-radius: 6px;
+    cursor: crosshair;
+  }
+  #glCanvas {
+    width: 100%;
+    height: 440px;
+    display: block;
+    border-radius: 6px;
+    background: radial-gradient(circle at 50% 35%, #1e293b 0%, #0b1120 100%);
+    cursor: grab;
+  }
+  #glCanvas:active { cursor: grabbing; }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    margin-bottom: 10px;
+    font-size: 12px;
+  }
+  .controls label { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+  button {
+    background: #334155;
+    color: var(--text);
+    border: 1px solid #475569;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button:hover { background: #475569; }
+  button.active { background: #0284c7; border-color: #38bdf8; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  h2 {
+    margin: 0 0 10px;
+    font-size: 13px;
+    color: var(--accent);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .badge.safe { background: rgba(16,185,129,0.2); color: #34d399; }
+  .badge.margin { background: rgba(245,158,11,0.2); color: #fbbf24; }
+  .badge.col { background: rgba(239,68,68,0.2); color: #f87171; }
+  .kv { display: grid; grid-template-columns: 115px 1fr; row-gap: 5px; font-size: 13px; margin-bottom: 8px; }
+  .kv .k { color: var(--muted); }
+  .pair-list, .wp-list {
+    max-height: 220px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 6px;
+  }
+  .pair-item, .wp-item {
+    font-size: 12px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: #0f172a;
+    border: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .pair-item { cursor: pointer; }
+  .pair-item:hover { border-color: var(--accent); }
+  .pair-item.selected { border-color: #f87171; background: rgba(239,68,68,0.15); }
+  .hint { font-size: 12px; color: var(--muted); line-height: 1.45; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); margin-top: 8px; flex-wrap: wrap; }
+  .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 5px; }
+  .sliders {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 10px;
+    font-size: 12px;
+  }
+  .slider-box {
+    background: #0f172a;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+  .slider-box input[type=range] { width: 100%; margin-top: 4px; }
+  .slider-hdr { display: flex; justify-content: space-between; color: var(--muted); }
+  .slider-hdr strong { color: var(--text); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Elevator–Arm (x, θ) Collision Map &amp; 3D Visualizer</h1>
+  <div class="stats" id="headerStats"></div>
+</header>
+
+<div class="main-grid">
+  <div class="card">
+    <h2>
+      <span>2D Configuration Space (x, θ)</span>
+      <span id="pathBadge"></span>
+    </h2>
+    <div class="controls">
+      <label id="marginControl">
+        Safety Margin (<span id="clrUnitLabel"></span>):
+        <input type="range" id="marginSlider" min="0" max="1" step="0.01" value="0" />
+        <strong id="marginValue">0</strong>
+      </label>
+      <button id="pathModeBtn">Path Planner: Off</button>
+      <button id="playPathBtn" disabled>▶ Play Path</button>
+      <button id="clearPathBtn">Clear Path</button>
+      <button id="clearFilterBtn" style="display:none">Show All Pairs</button>
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="mapCanvas" width="960" height="580"></canvas>
+    </div>
+    <div class="legend">
+      <span><i class="swatch" style="background:#dc2626"></i>Collision</span>
+      <span><i class="swatch" style="background:#f59e0b"></i>Within Margin</span>
+      <span><i class="swatch" style="background:#10b981"></i>Safe</span>
+      <span><i class="swatch" style="background:#38bdf8"></i>Minimal Straight-Line Path</span>
+    </div>
+  </div>
+
+  <div class="card" id="vizCard">
+    <h2>
+      <span>3D Robot Visualizer</span>
+      <span id="vizPoseBadge"></span>
+    </h2>
+    <div class="controls">
+      <button data-view="iso">Iso</button>
+      <button data-view="side">Side</button>
+      <button data-view="front">Front</button>
+      <button data-view="top">Top</button>
+      <span class="hint" style="margin-left:auto;">Drag: orbit · Right/Shift-drag: pan · Scroll: zoom</span>
+    </div>
+    <canvas id="glCanvas"></canvas>
+    <div class="sliders">
+      <div class="slider-box">
+        <div class="slider-hdr"><span>Elevator x</span><strong id="xSliderVal">—</strong></div>
+        <input type="range" id="xSlider" min="0" max="1" step="1" value="0" />
+      </div>
+      <div class="slider-box">
+        <div class="slider-hdr"><span>Arm θ</span><strong id="thSliderVal">—</strong></div>
+        <input type="range" id="thSlider" min="0" max="1" step="1" value="0" />
+      </div>
+    </div>
+    <div class="legend" style="margin-top:8px;">
+      <span><i class="swatch" style="background:#94a3b8"></i>Static</span>
+      <span><i class="swatch" style="background:#3b82f6"></i>Elevator</span>
+      <span><i class="swatch" style="background:#10b981"></i>Arm</span>
+      <span><i class="swatch" style="background:#ef4444"></i>Colliding Part</span>
+    </div>
+  </div>
+</div>
+
+<div class="bottom-grid">
+  <div class="card">
+    <h2>Inspected Pose</h2>
+    <div id="poseInfo" class="hint">Hover or click any cell on the map (or drag the 3D sliders) to inspect (x, θ), clearance, and colliding parts.</div>
+  </div>
+
+  <div class="card">
+    <h2>
+      <span>Minimal Straight-Line Path</span>
+      <button id="copyWpBtn" style="display:none;text-transform:none;letter-spacing:0;">Copy JSON</button>
+    </h2>
+    <div id="pathInfo" class="hint">Toggle <strong>Path Planner</strong> and click a Start and Goal (x, θ) pose on the map. The planner finds a collision-free trajectory simplified to the minimal number of straight-line segments.</div>
+    <div class="wp-list" id="wpList"></div>
+  </div>
+
+  <div class="card">
+    <h2>Top Colliding Part Pairs</h2>
+    <div class="hint">Click a pair to isolate poses where that specific pair collides.</div>
+    <div class="pair-list" id="pairList"></div>
+  </div>
+</div>
+
+<script>
+const DATA = __PAYLOAD_JSON__;
+const VIZ = __VIZ_JSON__;
+
+const xs = DATA.x_values;
+const thetas = DATA.theta_values;
+const nx = xs.length;
+const nt = thetas.length;
+const hasClearance = DATA.clearance_grid !== null;
+
+const canvas = document.getElementById("mapCanvas");
+const ctx = canvas.getContext("2d");
+
+const PAD = { left: 68, right: 24, top: 20, bottom: 50 };
+const plotW = canvas.width - PAD.left - PAD.right;
+const plotH = canvas.height - PAD.top - PAD.bottom;
+
+let liveMargin = DATA.summary.clearance_margin || 0;
+let filterPairId = null;
+let lockedCell = { ix: Math.floor(nx / 2), it: Math.floor(nt / 2) };
+let hoverCell = null;
+let pathMode = false;
+let pathStart = null;
+let pathGoal = null;
+let minimalWaypoints = null; // Array of { ix, it } simplified to minimal straight-line segments
+let rawGridPathLen = 0;
+let animPlaying = false;
+let animFrac = 0; // 0..1 along minimalWaypoints
+let animPose = null; // { xVal, thVal, ix, it }
+let animRaf = null;
+let lastAnimTs = 0;
+
+// Offscreen cached heatmap layer so hover/animation redraws at 60 FPS even on 151x361 grids
+let heatmapOffscreen = document.createElement("canvas");
+heatmapOffscreen.width = plotW;
+heatmapOffscreen.height = plotH;
+let heatmapDirty = true;
+
+let maxClearance = 1e-3;
+if (hasClearance) {
+  const vals = [];
+  for (let ix = 0; ix < nx; ix++) {
+    for (let it = 0; it < nt; it++) {
+      const v = DATA.clearance_grid[ix][it];
+      if (v !== null && v > 0) vals.push(v);
+    }
+  }
+  vals.sort((a, b) => a - b);
+  if (vals.length > 0) {
+    maxClearance = Math.max(vals[Math.floor(vals.length * 0.95)], 1e-3);
+  }
+}
+
+const marginSlider = document.getElementById("marginSlider");
+const marginValue = document.getElementById("marginValue");
+document.getElementById("clrUnitLabel").textContent = DATA.units.clearance;
+if (hasClearance) {
+  const sliderMax = Math.max(maxClearance, liveMargin * 1.5, 0.5);
+  marginSlider.max = sliderMax.toFixed(3);
+  marginSlider.step = (sliderMax / 200).toFixed(4);
+  marginSlider.value = liveMargin;
+  marginValue.textContent = liveMargin.toFixed(3);
+} else {
+  document.getElementById("marginControl").style.display = "none";
+}
+
+const xSlider = document.getElementById("xSlider");
+const thSlider = document.getElementById("thSlider");
+xSlider.max = String(Math.max(0, nx - 1));
+thSlider.max = String(Math.max(0, nt - 1));
+xSlider.value = String(lockedCell.ix);
+thSlider.value = String(lockedCell.it);
+
+function isColliding(ix, it) {
+  if (filterPairId !== null) {
+    return DATA.colliding_pair_ids[ix][it].includes(filterPairId);
+  }
+  return DATA.collision_grid[ix][it] === 1;
+}
+
+function isMarginViolated(ix, it) {
+  if (!hasClearance || isColliding(ix, it)) return false;
+  const v = DATA.clearance_grid[ix][it];
+  return v !== null && liveMargin > 0 && v < liveMargin;
+}
+
+function isUnsafe(ix, it) {
+  return isColliding(ix, it) || isMarginViolated(ix, it);
+}
+
+function clearanceColor(val) {
+  const t = Math.max(0, Math.min(1, (val - liveMargin) / Math.max(maxClearance - liveMargin, 1e-6)));
+  const r = Math.round(16 + t * 118);
+  const g = Math.round(115 + t * 124);
+  const b = Math.round(135 - t * 45);
+  return `rgb(${r},${g},${b})`;
+}
+
+function rebuildHeatmapLayer() {
+  const octx = heatmapOffscreen.getContext("2d");
+  const cw = plotW / nt;
+  const ch = plotH / nx;
+  for (let ix = 0; ix < nx; ix++) {
+    const y = (nx - 1 - ix) * ch;
+    for (let it = 0; it < nt; it++) {
+      const x = it * cw;
+      if (isColliding(ix, it)) {
+        octx.fillStyle = "#dc2626";
+      } else if (isMarginViolated(ix, it)) {
+        octx.fillStyle = "#f59e0b";
+      } else if (hasClearance && DATA.clearance_grid[ix][it] !== null) {
+        octx.fillStyle = clearanceColor(DATA.clearance_grid[ix][it]);
+      } else {
+        octx.fillStyle = "#10b981";
+      }
+      octx.fillRect(x, y, Math.ceil(cw), Math.ceil(ch));
+    }
+  }
+  heatmapDirty = false;
+  updateStats();
+}
+
+function updateStats() {
+  let col = 0, marg = 0, safe = 0;
+  for (let ix = 0; ix < nx; ix++) {
+    for (let it = 0; it < nt; it++) {
+      if (isColliding(ix, it)) col++;
+      else if (isMarginViolated(ix, it)) marg++;
+      else safe++;
+    }
+  }
+  const tot = nx * nt;
+  document.getElementById("headerStats").innerHTML =
+    `<span>Grid: <strong>${nx}×${nt}</strong></span>` +
+    `<span>Safe: <strong style="color:#34d399">${(100*safe/tot).toFixed(1)}%</strong></span>` +
+    (hasClearance ? `<span>Margin: <strong style="color:#fbbf24">${(100*marg/tot).toFixed(1)}%</strong></span>` : "") +
+    `<span>Colliding: <strong style="color:#f87171">${(100*col/tot).toFixed(1)}%</strong></span>`;
+}
+
+function cellToCanvasCenter(ix, it) {
+  const cw = plotW / nt;
+  const ch = plotH / nx;
+  return {
+    cx: PAD.left + (it + 0.5) * cw,
+    cy: PAD.top + (nx - 1 - ix + 0.5) * ch,
+  };
+}
+
+// Conservative continuous line-of-sight check between two grid cells (never clips corners)
+function lineOfSight(ix0, it0, ix1, it1) {
+  const dx = ix1 - ix0;
+  const dt = it1 - it0;
+  const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dt)) * 1.5));
+  let prevIx = ix0, prevIt = it0;
+  for (let s = 0; s <= steps; s++) {
+    const f = s / steps;
+    const rix = Math.round(ix0 + f * dx);
+    const rit = Math.round(it0 + f * dt);
+    if (rix < 0 || rix >= nx || rit < 0 || rit >= nt || isUnsafe(rix, rit)) return false;
+    // Guard diagonal cell transitions so segments never sneak through touching obstacle corners
+    if (rix !== prevIx && rit !== prevIt) {
+      if (isUnsafe(prevIx, rit) || isUnsafe(rix, prevIt)) return false;
+    }
+    prevIx = rix;
+    prevIt = rit;
+  }
+  return true;
+}
+
+// Fast binary min-heap for Lazy Theta* / A*
+class MinHeap {
+  constructor() { this.a = []; }
+  get size() { return this.a.length; }
+  push(k, p) {
+    const a = this.a;
+    a.push([p, k]);
+    let i = a.length - 1;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (a[parent][0] <= a[i][0]) break;
+      const tmp = a[parent]; a[parent] = a[i]; a[i] = tmp;
+      i = parent;
+    }
+  }
+  pop() {
+    const a = this.a;
+    const top = a[0];
+    const last = a.pop();
+    if (a.length > 0) {
+      a[0] = last;
+      let i = 0;
+      const n = a.length;
+      while (true) {
+        let l = (i << 1) + 1, r = l + 1, sm = i;
+        if (l < n && a[l][0] < a[sm][0]) sm = l;
+        if (r < n && a[r][0] < a[sm][0]) sm = r;
+        if (sm === i) break;
+        const tmp = a[i]; a[i] = a[sm]; a[sm] = tmp;
+        i = sm;
+      }
+    }
+    return top;
+  }
+}
+
+// Exact DP minimization of straight-line segment count (tie-broken by shortest Euclidean length)
+function minimizeStraightSegments(rawPts) {
+  if (!rawPts || rawPts.length <= 2) return rawPts;
+
+  // Subsample densely (capped at ~260 candidate nodes) so DP runs in < 5ms even on 151x361 grids
+  const maxNodes = 260;
+  let pts = rawPts;
+  if (rawPts.length > maxNodes) {
+    pts = [rawPts[0]];
+    const stride = (rawPts.length - 1) / (maxNodes - 1);
+    for (let k = 1; k < maxNodes - 1; k++) {
+      const p = rawPts[Math.round(k * stride)];
+      const prev = pts[pts.length - 1];
+      if (p.ix !== prev.ix || p.it !== prev.it) pts.push(p);
+    }
+    pts.push(rawPts[rawPts.length - 1]);
+  }
+
+  const m = pts.length;
+  const dpSeg = new Int32Array(m).fill(1e9);
+  const dpLen = new Float64Array(m).fill(Infinity);
+  const prevIdx = new Int32Array(m).fill(-1);
+  dpSeg[0] = 0;
+  dpLen[0] = 0;
+
+  for (let i = 0; i < m - 1; i++) {
+    if (dpSeg[i] >= 1e9) continue;
+    const pi = pts[i];
+    for (let j = m - 1; j > i; j--) {
+      // Prune if even 1 extra segment cannot beat current best segment count at j
+      if (dpSeg[i] + 1 > dpSeg[j]) continue;
+      const pj = pts[j];
+      const segLen = Math.hypot(pj.ix - pi.ix, pj.it - pi.it);
+      if (dpSeg[i] + 1 === dpSeg[j] && dpLen[i] + segLen >= dpLen[j] - 1e-6) continue;
+      if (lineOfSight(pi.ix, pi.it, pj.ix, pj.it)) {
+        dpSeg[j] = dpSeg[i] + 1;
+        dpLen[j] = dpLen[i] + segLen;
+        prevIdx[j] = i;
+      }
+    }
+  }
+
+  if (prevIdx[m - 1] === -1) return rawPts;
+  const out = [];
+  let cur = m - 1;
+  while (cur !== -1) {
+    out.push(pts[cur]);
+    cur = prevIdx[cur];
+  }
+  return out.reverse();
+}
+
+// Try to eliminate extra segments further by sliding intermediate waypoints along free space
+function tryCollapseThreeToTwo(wps) {
+  if (!wps || wps.length <= 2) return wps;
+  let cur = wps.slice();
+  let improved = true;
+  while (improved && cur.length >= 3) {
+    improved = false;
+    // Try direct skip first
+    for (let i = 0; i + 2 < cur.length; i++) {
+      if (lineOfSight(cur[i].ix, cur[i].it, cur[i + 2].ix, cur[i + 2].it)) {
+        cur.splice(i + 1, 1);
+        improved = true;
+        break;
+      }
+    }
+    if (improved) continue;
+
+    // For any 4 consecutive waypoints A-B-C-D (3 segments), check if a single corner M
+    // on the bounding rays or intersection of lines AB & CD can replace B & C (3 -> 2 segments!)
+    for (let i = 0; i + 3 < cur.length; i++) {
+      const A = cur[i], B = cur[i + 1], C = cur[i + 2], D = cur[i + 3];
+      let bestM = null, bestLen = Infinity;
+      // Candidate M points: midpoint of B-C, projections, and line intersection of AB & CD
+      const cands = [
+        { ix: Math.round((B.ix + C.ix) / 2), it: Math.round((B.it + C.it) / 2) },
+        { ix: B.ix, it: C.it },
+        { ix: C.ix, it: B.it },
+        { ix: A.ix, it: D.it },
+        { ix: D.ix, it: A.it },
+      ];
+      // Line intersection of AB and CD
+      const a1 = B.ix - A.ix, b1 = B.it - A.it;
+      const a2 = D.ix - C.ix, b2 = D.it - C.it;
+      const det = a1 * b2 - b1 * a2;
+      if (Math.abs(det) > 1e-6) {
+        const t = ((C.ix - A.ix) * b2 - (C.it - A.it) * a2) / det;
+        const mix = Math.round(A.ix + t * a1);
+        const mit = Math.round(A.it + t * b1);
+        if (mix >= 0 && mix < nx && mit >= 0 && mit < nt) {
+          cands.push({ ix: mix, it: mit });
+        }
+      }
+      for (const M of cands) {
+        if (M.ix < 0 || M.ix >= nx || M.it < 0 || M.it >= nt || isUnsafe(M.ix, M.it)) continue;
+        if (lineOfSight(A.ix, A.it, M.ix, M.it) && lineOfSight(M.ix, M.it, D.ix, D.it)) {
+          const len = Math.hypot(M.ix - A.ix, M.it - A.it) + Math.hypot(D.ix - M.ix, D.it - M.it);
+          if (len < bestLen) { bestLen = len; bestM = M; }
+        }
+      }
+      if (bestM) {
+        cur.splice(i + 1, 2, bestM);
+        improved = true;
+        break;
+      }
+    }
+  }
+  return cur;
+}
+
+// Search globally for the shortest collision-free 2-segment path Start -> M -> Goal
+function findBestTwoSegmentPath(start, goal) {
+  let bestM = null;
+  let bestLen = Infinity;
+
+  const tryM = (ix, it) => {
+    if (ix < 0 || ix >= nx || it < 0 || it >= nt || isUnsafe(ix, it)) return;
+    const len = Math.hypot(ix - start.ix, it - start.it) + Math.hypot(goal.ix - ix, goal.it - it);
+    if (len >= bestLen - 1e-6) return;
+    if (lineOfSight(start.ix, start.it, ix, it) && lineOfSight(ix, it, goal.ix, goal.it)) {
+      bestLen = len;
+      bestM = { ix, it };
+    }
+  };
+
+  // Axis-aligned L-corners first
+  tryM(start.ix, goal.it);
+  tryM(goal.ix, start.it);
+
+  // Coarse global sweep across free space (e.g. 24x24 grid)
+  const gx = Math.min(24, nx);
+  const gt = Math.min(24, nt);
+  for (let a = 0; a < gx; a++) {
+    const ix = Math.round(a * (nx - 1) / Math.max(1, gx - 1));
+    for (let b = 0; b < gt; b++) {
+      const it = Math.round(b * (nt - 1) / Math.max(1, gt - 1));
+      tryM(ix, it);
+    }
+  }
+  if (!bestM) return null;
+
+  // Local coordinate refinement to tighten the corner right onto the obstacle boundary
+  for (let step of [8, 4, 2, 1]) {
+    let moved = true;
+    while (moved) {
+      moved = false;
+      const cur = bestM;
+      for (const [dx, dt] of [[-step,0],[step,0],[0,-step],[0,step],[-step,-step],[-step,step],[step,-step],[step,step]]) {
+        const before = bestLen;
+        tryM(cur.ix + dx, cur.it + dt);
+        if (bestLen < before - 1e-6) moved = true;
+      }
+    }
+  }
+  return [start, bestM, goal];
+}
+
+// Compute minimal straight-line path: 1-segment LOS -> global 2-segment search -> A* + exact DP minimization
+function findMinimalStraightPath(start, goal) {
+  if (isUnsafe(start.ix, start.it) || isUnsafe(goal.ix, goal.it)) return null;
+  if (start.ix === goal.ix && start.it === goal.it) {
+    rawGridPathLen = 1;
+    return [start];
+  }
+
+  // 1) 1-segment straight line
+  if (lineOfSight(start.ix, start.it, goal.ix, goal.it)) {
+    rawGridPathLen = 2;
+    return [start, goal];
+  }
+
+  // 2) Global optimal 2-segment path (guarantees minimal 2 segments whenever any single-turn path exists!)
+  const twoSeg = findBestTwoSegmentPath(start, goal);
+  if (twoSeg) {
+    rawGridPathLen = Math.round(
+      Math.hypot(twoSeg[1].ix - start.ix, twoSeg[1].it - start.it) +
+      Math.hypot(goal.ix - twoSeg[1].ix, goal.it - twoSeg[1].it)
+    );
+    return twoSeg;
+  }
+
+  // 3) Run fast binary-heap A* to get a globally valid collision-free path for >=3 segment mazes
+  const key = (ix, it) => ix * nt + it;
+  const N = nx * nt;
+  const gScore = new Float64Array(N).fill(Infinity);
+  const cameFrom = new Int32Array(N).fill(-1);
+  const closed = new Uint8Array(N);
+  const heap = new MinHeap();
+
+  const sKey = key(start.ix, start.it);
+  const gKey = key(goal.ix, goal.it);
+  gScore[sKey] = 0;
+  heap.push(sKey, Math.hypot(goal.ix - start.ix, goal.it - start.it));
+
+  const dirs = [
+    [-1, 0, 1], [1, 0, 1], [0, -1, 1], [0, 1, 1],
+    [-1, -1, 1.41421356], [-1, 1, 1.41421356], [1, -1, 1.41421356], [1, 1, 1.41421356],
+  ];
+
+  let found = false;
+  while (heap.size > 0) {
+    const [, cur] = heap.pop();
+    if (closed[cur]) continue;
+    if (cur === gKey) { found = true; break; }
+    closed[cur] = 1;
+    const cix = Math.floor(cur / nt), cit = cur % nt;
+    const curG = gScore[cur];
+
+    for (let d = 0; d < 8; d++) {
+      const nix = cix + dirs[d][0], nit = cit + dirs[d][1];
+      if (nix < 0 || nix >= nx || nit < 0 || nit >= nt) continue;
+      if (isUnsafe(nix, nit)) continue;
+      if (d >= 4 && (isUnsafe(cix, nit) || isUnsafe(nix, cit))) continue;
+      const nk = nix * nt + nit;
+      if (closed[nk]) continue;
+      const ng = curG + dirs[d][2];
+      if (ng < gScore[nk]) {
+        gScore[nk] = ng;
+        cameFrom[nk] = cur;
+        heap.push(nk, ng + Math.hypot(goal.ix - nix, goal.it - nit));
+      }
+    }
+  }
+  if (!found) return null;
+
+  const rawPath = [];
+  let p = gKey;
+  while (p !== -1) {
+    rawPath.push({ ix: Math.floor(p / nt), it: p % nt });
+    p = cameFrom[p];
+  }
+  rawPath.reverse();
+  rawGridPathLen = rawPath.length;
+
+  // 4) Exact DP minimum-segment simplification + 3->2 corner collapse
+  return tryCollapseThreeToTwo(minimizeStraightSegments(rawPath));
+}
+
+function render2D() {
+  if (heatmapDirty) rebuildHeatmapLayer();
+
+  ctx.fillStyle = "#0f172a";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(heatmapOffscreen, PAD.left, PAD.top);
+
+  const cw = plotW / nt;
+  const ch = plotH / nx;
+
+  // Border & ticks
+  ctx.strokeStyle = "#475569";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(PAD.left, PAD.top, plotW, plotH);
+
+  ctx.fillStyle = "#cbd5e1";
+  ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+  ctx.textAlign = "center";
+  const xTickCount = Math.min(9, nt);
+  for (let i = 0; i < xTickCount; i++) {
+    const it = Math.round(i * (nt - 1) / Math.max(1, xTickCount - 1));
+    const px = PAD.left + (it + 0.5) * cw;
+    ctx.beginPath();
+    ctx.moveTo(px, PAD.top + plotH);
+    ctx.lineTo(px, PAD.top + plotH + 5);
+    ctx.stroke();
+    ctx.fillText(thetas[it].toFixed(0), px, PAD.top + plotH + 19);
+  }
+  ctx.fillText(`Arm Angle θ (${DATA.units.theta})`, PAD.left + plotW / 2, canvas.height - 9);
+
+  ctx.textAlign = "right";
+  const yTickCount = Math.min(7, nx);
+  for (let i = 0; i < yTickCount; i++) {
+    const ix = Math.round(i * (nx - 1) / Math.max(1, yTickCount - 1));
+    const py = PAD.top + (nx - 1 - ix + 0.5) * ch;
+    ctx.beginPath();
+    ctx.moveTo(PAD.left - 5, py);
+    ctx.lineTo(PAD.left, py);
+    ctx.stroke();
+    ctx.fillText(xs[ix].toFixed(1), PAD.left - 9, py + 4);
+  }
+
+  ctx.save();
+  ctx.translate(16, PAD.top + plotH / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.textAlign = "center";
+  ctx.fillText(`Elevator Height x (${DATA.units.x})`, 0, 0);
+  ctx.restore();
+
+  // Direct dashed reference line when path has >1 segment
+  if (pathStart && pathGoal && minimalWaypoints && minimalWaypoints.length > 2) {
+    const s = cellToCanvasCenter(pathStart.ix, pathStart.it);
+    const g = cellToCanvasCenter(pathGoal.ix, pathGoal.it);
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.setLineDash([5, 5]);
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(s.cx, s.cy);
+    ctx.lineTo(g.cx, g.cy);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Minimal straight-line segments + numbered waypoints
+  if (minimalWaypoints && minimalWaypoints.length > 1) {
+    ctx.strokeStyle = "#0f172a";
+    ctx.lineWidth = 5;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    minimalWaypoints.forEach((pt, idx) => {
+      const c = cellToCanvasCenter(pt.ix, pt.it);
+      if (idx === 0) ctx.moveTo(c.cx, c.cy);
+      else ctx.lineTo(c.cx, c.cy);
+    });
+    ctx.stroke();
+
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    minimalWaypoints.forEach((pt, idx) => {
+      const c = cellToCanvasCenter(pt.ix, pt.it);
+      if (idx === 0) ctx.moveTo(c.cx, c.cy);
+      else ctx.lineTo(c.cx, c.cy);
+    });
+    ctx.stroke();
+
+    minimalWaypoints.forEach((pt, idx) => {
+      const c = cellToCanvasCenter(pt.ix, pt.it);
+      const isEnd = idx === 0 || idx === minimalWaypoints.length - 1;
+      ctx.fillStyle = idx === 0 ? "#22d3ee" : (idx === minimalWaypoints.length - 1 ? "#a855f7" : "#f8fafc");
+      ctx.strokeStyle = "#0f172a";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(c.cx, c.cy, isEnd ? 8 : 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "bold 10px ui-sans-serif, system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(String(idx), c.cx, c.cy + 3.5);
+    });
+  } else if (pathStart) {
+    const c = cellToCanvasCenter(pathStart.ix, pathStart.it);
+    ctx.fillStyle = "#22d3ee";
+    ctx.strokeStyle = "#0f172a";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(c.cx, c.cy, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Animated playhead marker
+  if (animPose) {
+    const c = cellToCanvasCenter(animPose.ix, animPose.it);
+    ctx.fillStyle = "#fde047";
+    ctx.strokeStyle = "#0f172a";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(c.cx, c.cy, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Crosshair for hovered / locked cell
+  const active = animPose ? { ix: Math.round(animPose.ix), it: Math.round(animPose.it) } : (hoverCell || lockedCell);
+  if (active) {
+    const c = cellToCanvasCenter(active.ix, active.it);
+    ctx.strokeStyle = "rgba(255,255,255,0.6)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(PAD.left, c.cy);
+    ctx.lineTo(PAD.left + plotW, c.cy);
+    ctx.moveTo(c.cx, PAD.top);
+    ctx.lineTo(c.cx, PAD.top + plotH);
+    ctx.stroke();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(c.cx - Math.max(cw/2, 3), c.cy - Math.max(ch/2, 3), Math.max(cw, 6), Math.max(ch, 6));
+  }
+}
+
+function getCollidingPartNamesAt(ix, it) {
+  const names = new Set();
+  const ids = DATA.colliding_pair_ids[ix][it];
+  for (const id of ids) {
+    const label = DATA.pair_labels[id];
+    const parts = label.split(" <-> ");
+    for (const p of parts) names.add(p);
+  }
+  return names;
+}
+
+function showPose(cell, continuousPose = null) {
+  if (!cell) return;
+  const ix = Math.max(0, Math.min(nx - 1, Math.round(cell.ix)));
+  const it = Math.max(0, Math.min(nt - 1, Math.round(cell.it)));
+  const xVal = continuousPose ? continuousPose.xVal : xs[ix];
+  const thVal = continuousPose ? continuousPose.thVal : thetas[it];
+
+  const col = isColliding(ix, it);
+  const mviol = isMarginViolated(ix, it);
+  const badge = col
+    ? `<span class="badge col">COLLISION</span>`
+    : mviol
+      ? `<span class="badge margin">WITHIN MARGIN</span>`
+      : `<span class="badge safe">SAFE</span>`;
+
+  document.getElementById("vizPoseBadge").innerHTML = badge;
+  document.getElementById("xSliderVal").textContent = `${xVal.toFixed(2)} ${DATA.units.x}`;
+  document.getElementById("thSliderVal").textContent = `${thVal.toFixed(1)} ${DATA.units.theta}`;
+  if (!continuousPose) {
+    xSlider.value = String(ix);
+    thSlider.value = String(it);
+  }
+
+  const clr = hasClearance ? DATA.clearance_grid[ix][it] : null;
+  const colPairs = DATA.colliding_pair_ids[ix][it].map(id => DATA.pair_labels[id]);
+  const closestId = DATA.closest_pair_ids ? DATA.closest_pair_ids[ix][it] : null;
+  const closestLabel = closestId !== null ? DATA.pair_labels[closestId] : "—";
+
+  let pairHtml = "";
+  if (colPairs.length > 0) {
+    pairHtml = `<div style="margin-top:8px;font-size:12px;color:#fca5a5;"><strong>Colliding Pairs (${colPairs.length}):</strong><ul style="margin:4px 0 0 18px;padding:0;max-height:110px;overflow-y:auto;">` +
+      colPairs.slice(0, 15).map(p => `<li>${p}</li>`).join("") +
+      (colPairs.length > 15 ? `<li>…and ${colPairs.length - 15} more</li>` : "") +
+      `</ul></div>`;
+  } else {
+    pairHtml = `<div style="margin-top:8px;font-size:12px;color:#94a3b8;"><strong>Closest Pair:</strong> ${closestLabel}</div>`;
+  }
+
+  document.getElementById("poseInfo").innerHTML =
+    `<div style="margin-bottom:6px;">${badge}</div>` +
+    `<div class="kv">` +
+    `<div class="k">Elevator x</div><div><strong>${xVal.toFixed(3)} ${DATA.units.x}</strong></div>` +
+    `<div class="k">Arm θ</div><div><strong>${thVal.toFixed(2)} ${DATA.units.theta}</strong></div>` +
+    `<div class="k">Clearance</div><div><strong>${clr === null ? "—" : clr.toFixed(4) + " " + DATA.units.clearance}</strong></div>` +
+    `</div>${pairHtml}`;
+
+  if (visualizer3D) {
+    visualizer3D.setPose(xVal, thVal, getCollidingPartNamesAt(ix, it));
+  }
+}
+
+function stopAnimation() {
+  animPlaying = false;
+  animPose = null;
+  if (animRaf) cancelAnimationFrame(animRaf);
+  animRaf = null;
+  const btn = document.getElementById("playPathBtn");
+  btn.textContent = "▶ Play Path";
+  btn.classList.remove("active");
+}
+
+function updatePath() {
+  stopAnimation();
+  const el = document.getElementById("pathInfo");
+  const wpEl = document.getElementById("wpList");
+  const copyBtn = document.getElementById("copyWpBtn");
+  const playBtn = document.getElementById("playPathBtn");
+  const pBadge = document.getElementById("pathBadge");
+
+  wpEl.innerHTML = "";
+  copyBtn.style.display = "none";
+  playBtn.disabled = true;
+  pBadge.innerHTML = "";
+
+  if (!pathStart) {
+    el.innerHTML = "Click a <strong>Start</strong> cell on the map.";
+    return;
+  }
+  if (!pathGoal) {
+    el.innerHTML = `Start: <strong>(${xs[pathStart.ix].toFixed(2)} ${DATA.units.x}, ${thetas[pathStart.it].toFixed(1)} ${DATA.units.theta})</strong>. Now click a <strong>Goal</strong> cell.`;
+    return;
+  }
+
+  const straightOk = lineOfSight(pathStart.ix, pathStart.it, pathGoal.ix, pathGoal.it);
+  minimalWaypoints = findMinimalStraightPath(pathStart, pathGoal);
+  const sStr = `(${xs[pathStart.ix].toFixed(2)} ${DATA.units.x}, ${thetas[pathStart.it].toFixed(1)} ${DATA.units.theta})`;
+  const gStr = `(${xs[pathGoal.ix].toFixed(2)} ${DATA.units.x}, ${thetas[pathGoal.it].toFixed(1)} ${DATA.units.theta})`;
+
+  if (!minimalWaypoints) {
+    el.innerHTML =
+      `<div>Start: <strong>${sStr}</strong> → Goal: <strong>${gStr}</strong></div>` +
+      `<div style="margin-top:6px;"><span class="badge col">NO COLLISION-FREE PATH</span></div>`;
+    return;
+  }
+
+  const segs = Math.max(0, minimalWaypoints.length - 1);
+  pBadge.innerHTML = `<span class="badge safe">${segs} straight segment${segs === 1 ? "" : "s"}</span>`;
+  el.innerHTML =
+    `<div>Direct line: ${straightOk ? '<span class="badge safe">SAFE</span>' : '<span class="badge col">COLLIDES</span>'}</div>` +
+    `<div style="margin-top:6px;">Minimal path: <span class="badge safe">${segs} straight segment${segs === 1 ? "" : "s"}</span> ` +
+    `<span class="hint">(simplified from ${rawGridPathLen} grid cells)</span></div>`;
+
+  minimalWaypoints.forEach((wp, idx) => {
+    const role = idx === 0 ? "Start" : (idx === minimalWaypoints.length - 1 ? "Goal" : `Turn ${idx}`);
+    const div = document.createElement("div");
+    div.className = "wp-item";
+    div.style.cursor = "pointer";
+    div.innerHTML = `<span><strong>#${idx} ${role}</strong></span><span>x = ${xs[wp.ix].toFixed(2)} ${DATA.units.x}, θ = ${thetas[wp.it].toFixed(1)} ${DATA.units.theta}</span>`;
+    div.addEventListener("click", () => {
+      lockedCell = { ix: wp.ix, it: wp.it };
+      showPose(lockedCell);
+      render2D();
+    });
+    wpEl.appendChild(div);
+  });
+
+  copyBtn.style.display = "inline-block";
+  playBtn.disabled = segs === 0;
+}
+
+function samplePathAt(frac) {
+  if (!minimalWaypoints || minimalWaypoints.length < 2) return null;
+  const segLens = [];
+  let totLen = 0;
+  for (let i = 0; i < minimalWaypoints.length - 1; i++) {
+    const a = minimalWaypoints[i], b = minimalWaypoints[i + 1];
+    // Weight x and theta normalized to [0,1] so animation speed looks natural across both axes
+    const d = Math.hypot((b.ix - a.ix) / Math.max(1, nx - 1), (b.it - a.it) / Math.max(1, nt - 1));
+    segLens.push(d);
+    totLen += d;
+  }
+  let target = Math.max(0, Math.min(1, frac)) * totLen;
+  for (let i = 0; i < segLens.length; i++) {
+    if (target <= segLens[i] || i === segLens.length - 1) {
+      const t = segLens[i] > 1e-9 ? Math.max(0, Math.min(1, target / segLens[i])) : 0;
+      const a = minimalWaypoints[i], b = minimalWaypoints[i + 1];
+      const ix = a.ix + t * (b.ix - a.ix);
+      const it = a.it + t * (b.it - a.it);
+      const xVal = xs[a.ix] + t * (xs[b.ix] - xs[a.ix]);
+      const thVal = thetas[a.it] + t * (thetas[b.it] - thetas[a.it]);
+      return { ix, it, xVal, thVal };
+    }
+    target -= segLens[i];
+  }
+  return null;
+}
+
+function tickAnimation(ts) {
+  if (!animPlaying) return;
+  if (!lastAnimTs) lastAnimTs = ts;
+  const dt = Math.min(0.1, (ts - lastAnimTs) / 1000);
+  lastAnimTs = ts;
+  const durationSec = Math.max(2.5, (minimalWaypoints.length - 1) * 1.4);
+  animFrac = (animFrac + dt / durationSec) % 1.0;
+  animPose = samplePathAt(animFrac);
+  if (animPose) {
+    showPose({ ix: Math.round(animPose.ix), it: Math.round(animPose.it) }, animPose);
+    render2D();
+  }
+  animRaf = requestAnimationFrame(tickAnimation);
+}
+
+// =============================================================================
+// Lightweight Zero-Dependency WebGL1 3D Robot Visualizer
+// =============================================================================
+function createWebGLVisualizer(glCanvas, vizData) {
+  if (!vizData) {
+    document.getElementById("vizCard").style.display = "none";
+    return null;
+  }
+  const gl = glCanvas.getContext("webgl", { antialias: true, alpha: true });
+  if (!gl) {
+    const wrap = glCanvas.parentElement;
+    const msg = document.createElement("div");
+    msg.className = "hint";
+    msg.textContent = "WebGL is unavailable in this browser.";
+    wrap.replaceChild(msg, glCanvas);
+    return null;
+  }
+
+  function decodeB64(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  }
+
+  // Unroll indexed triangles to flat-shaded vertex arrays so crisp CAD edges shade cleanly
+  function buildGroupMesh(gData) {
+    if (!gData || gData.f_count === 0) return null;
+    const qv = new Uint16Array(decodeB64(gData.v_b64));
+    const idx = gData.index_type === "u16"
+      ? new Uint16Array(decodeB64(gData.f_b64))
+      : new Uint32Array(decodeB64(gData.f_b64));
+
+    const bmin = gData.bbox_min, bmax = gData.bbox_max;
+    const sx = (bmax[0] - bmin[0]) / 65535.0;
+    const sy = (bmax[1] - bmin[1]) / 65535.0;
+    const sz = (bmax[2] - bmin[2]) / 65535.0;
+
+    const vCount = gData.v_count;
+    const vx = new Float32Array(vCount);
+    const vy = new Float32Array(vCount);
+    const vz = new Float32Array(vCount);
+    for (let i = 0; i < vCount; i++) {
+      vx[i] = bmin[0] + qv[i * 3] * sx;
+      vy[i] = bmin[1] + qv[i * 3 + 1] * sy;
+      vz[i] = bmin[2] + qv[i * 3 + 2] * sz;
+    }
+
+    const fCount = gData.f_count;
+    const pos = new Float32Array(fCount * 9);
+    const nrm = new Float32Array(fCount * 9);
+
+    for (let f = 0; f < fCount; f++) {
+      const i0 = idx[f * 3], i1 = idx[f * 3 + 1], i2 = idx[f * 3 + 2];
+      const x0 = vx[i0], y0 = vy[i0], z0 = vz[i0];
+      const x1 = vx[i1], y1 = vy[i1], z1 = vz[i1];
+      const x2 = vx[i2], y2 = vy[i2], z2 = vz[i2];
+
+      const e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
+      const e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
+      let nx_ = e1y * e2z - e1z * e2y;
+      let ny_ = e1z * e2x - e1x * e2z;
+      let nz_ = e1x * e2y - e1y * e2x;
+      const nl = Math.hypot(nx_, ny_, nz_) || 1.0;
+      nx_ /= nl; ny_ /= nl; nz_ /= nl;
+
+      const o = f * 9;
+      pos[o] = x0; pos[o + 1] = y0; pos[o + 2] = z0;
+      pos[o + 3] = x1; pos[o + 4] = y1; pos[o + 5] = z1;
+      pos[o + 6] = x2; pos[o + 7] = y2; pos[o + 8] = z2;
+
+      nrm[o] = nx_; nrm[o + 1] = ny_; nrm[o + 2] = nz_;
+      nrm[o + 3] = nx_; nrm[o + 4] = ny_; nrm[o + 5] = nz_;
+      nrm[o + 6] = nx_; nrm[o + 7] = ny_; nrm[o + 8] = nz_;
+    }
+
+    const posBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
+
+    const nrmBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, nrmBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, nrm, gl.STATIC_DRAW);
+
+    const partMap = new Map();
+    for (const [name, firstTri, triCount] of gData.parts) {
+      partMap.set(name, [firstTri * 3, triCount * 3]);
+    }
+    return { posBuf, nrmBuf, vertCount: fCount * 3, partMap };
+  }
+
+  const vsSrc = `
+    attribute vec3 aPos;
+    attribute vec3 aNrm;
+    uniform mat4 uProj;
+    uniform mat4 uView;
+    uniform mat4 uModel;
+    varying vec3 vNrm;
+    void main() {
+      vec4 wp = uModel * vec4(aPos, 1.0);
+      vNrm = normalize(mat3(uModel) * aNrm);
+      gl_Position = uProj * uView * wp;
+    }
+  `;
+  const fsSrc = `
+    precision mediump float;
+    varying vec3 vNrm;
+    uniform vec3 uColor;
+    uniform float uAlpha;
+    void main() {
+      vec3 n = normalize(vNrm);
+      vec3 l1 = normalize(vec3(0.55, 0.35, 0.80));
+      vec3 l2 = normalize(vec3(-0.6, -0.4, 0.3));
+      float d1 = abs(dot(n, l1));
+      float d2 = abs(dot(n, l2));
+      float shade = 0.28 + 0.56 * d1 + 0.20 * d2;
+      gl_FragColor = vec4(uColor * shade, uAlpha);
+    }
+  `;
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    return sh;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  const aPos = gl.getAttribLocation(prog, "aPos");
+  const aNrm = gl.getAttribLocation(prog, "aNrm");
+  const uProj = gl.getUniformLocation(prog, "uProj");
+  const uView = gl.getUniformLocation(prog, "uView");
+  const uModel = gl.getUniformLocation(prog, "uModel");
+  const uColor = gl.getUniformLocation(prog, "uColor");
+  const uAlpha = gl.getUniformLocation(prog, "uAlpha");
+
+  // Simple line shader for floor reference grid
+  const lvs = `attribute vec3 aPos; uniform mat4 uProj; uniform mat4 uView; void main() { gl_Position = uProj * uView * vec4(aPos, 1.0); }`;
+  const lfs = `precision mediump float; uniform vec4 uCol; void main() { gl_FragColor = uCol; }`;
+  const lprog = gl.createProgram();
+  gl.attachShader(lprog, compileShader(gl.VERTEX_SHADER, lvs));
+  gl.attachShader(lprog, compileShader(gl.FRAGMENT_SHADER, lfs));
+  gl.linkProgram(lprog);
+
+  const smin = vizData.scene_min, smax = vizData.scene_max;
+  const center0 = [(smin[0] + smax[0]) / 2, (smin[1] + smax[1]) / 2, (smin[2] + smax[2]) / 2];
+  const diag = Math.max(0.5, Math.hypot(smax[0] - smin[0], smax[1] - smin[1], smax[2] - smin[2]));
+
+  // Floor grid at scene_min.z
+  const gridVerts = [];
+  const gHalf = Math.ceil(diag);
+  const gStep = Math.max(0.1, Math.round(diag * 2) / 20);
+  const gz = smin[2];
+  for (let v = -gHalf; v <= gHalf + 1e-6; v += gStep) {
+    gridVerts.push(center0[0] + v, center0[1] - gHalf, gz, center0[0] + v, center0[1] + gHalf, gz);
+    gridVerts.push(center0[0] - gHalf, center0[1] + v, gz, center0[0] + gHalf, center0[1] + v, gz);
+  }
+  const gridBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(gridVerts), gl.STATIC_DRAW);
+
+  const meshes = {
+    static: buildGroupMesh(vizData.groups.static),
+    elevator: buildGroupMesh(vizData.groups.elevator),
+    arm: buildGroupMesh(vizData.groups.arm),
+  };
+
+  // Column-major 4x4 matrix helpers for WebGL
+  function mat4Identity() {
+    return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  }
+  function mat4Mul(a, b) {
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        o[c*4 + r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+      }
+    }
+    return o;
+  }
+  function mat4Translate(tx, ty, tz) {
+    return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, tx,ty,tz,1]);
+  }
+  function mat4RotateAxisPoint(axis, angle, pt) {
+    const [ux, uy, uz] = axis;
+    const c = Math.cos(angle), s = Math.sin(angle), t = 1 - c;
+    const r = new Float32Array([
+      t*ux*ux + c,      t*ux*uy + s*uz,  t*ux*uz - s*uy, 0,
+      t*ux*uy - s*uz,   t*uy*uy + c,     t*uy*uz + s*ux, 0,
+      t*ux*uz + s*uy,   t*uy*uz - s*ux,  t*uz*uz + c,    0,
+      0,                0,               0,              1,
+    ]);
+    return mat4Mul(mat4Translate(pt[0], pt[1], pt[2]), mat4Mul(r, mat4Translate(-pt[0], -pt[1], -pt[2])));
+  }
+  function mat4Perspective(fovy, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, (2 * far * near) * nf, 0,
+    ]);
+  }
+  function mat4LookAt(eye, tgt, up) {
+    let fx = tgt[0] - eye[0], fy = tgt[1] - eye[1], fz = tgt[2] - eye[2];
+    let fl = Math.hypot(fx, fy, fz) || 1;
+    fx /= fl; fy /= fl; fz /= fl;
+    let sx = fy * up[2] - fz * up[1], sy = fz * up[0] - fx * up[2], sz = fx * up[1] - fy * up[0];
+    let sl = Math.hypot(sx, sy, sz) || 1;
+    sx /= sl; sy /= sl; sz /= sl;
+    const ux = sy * fz - sz * fy, uy = sz * fx - sx * fz, uz = sx * fy - sy * fx;
+    return new Float32Array([
+      sx, ux, -fx, 0,
+      sy, uy, -fy, 0,
+      sz, uz, -fz, 0,
+      -(sx*eye[0] + sy*eye[1] + sz*eye[2]),
+      -(ux*eye[0] + uy*eye[1] + uz*eye[2]),
+      (fx*eye[0] + fy*eye[1] + fz*eye[2]),
+      1,
+    ]);
+  }
+
+  let camAz = 0.65, camEl = 0.32, camDist = diag * 1.45;
+  let camTarget = center0.slice();
+  let curElevMat = mat4Identity();
+  let curArmMat = mat4Identity();
+  let curCollidingNames = new Set();
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(glCanvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(glCanvas.clientHeight * dpr));
+    if (glCanvas.width !== w || glCanvas.height !== h) {
+      glCanvas.width = w;
+      glCanvas.height = h;
+    }
+    gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+  }
+
+  function draw() {
+    resize();
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+
+    const aspect = glCanvas.width / Math.max(1, glCanvas.height);
+    const proj = mat4Perspective(Math.PI / 4, aspect, diag * 0.01, diag * 20);
+    const ce = Math.cos(camEl), se = Math.sin(camEl);
+    const eye = [
+      camTarget[0] + camDist * ce * Math.cos(camAz),
+      camTarget[1] + camDist * ce * Math.sin(camAz),
+      camTarget[2] + camDist * se,
+    ];
+    const up = Math.abs(se) > 0.99 ? [0, 1, 0] : [0, 0, 1];
+    const view = mat4LookAt(eye, camTarget, up);
+
+    // Draw floor grid
+    gl.useProgram(lprog);
+    gl.uniformMatrix4fv(gl.getUniformLocation(lprog, "uProj"), false, proj);
+    gl.uniformMatrix4fv(gl.getUniformLocation(lprog, "uView"), false, view);
+    gl.uniform4f(gl.getUniformLocation(lprog, "uCol"), 0.28, 0.35, 0.45, 0.45);
+    const laPos = gl.getAttribLocation(lprog, "aPos");
+    gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
+    gl.enableVertexAttribArray(laPos);
+    gl.vertexAttribPointer(laPos, 3, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.LINES, 0, gridVerts.length / 3);
+
+    // Draw robot groups
+    gl.useProgram(prog);
+    gl.uniformMatrix4fv(uProj, false, proj);
+    gl.uniformMatrix4fv(uView, false, view);
+
+    const groupStyles = [
+      ["static", mat4Identity(), [0.58, 0.64, 0.72]],
+      ["elevator", curElevMat, [0.23, 0.51, 0.96]],
+      ["arm", curArmMat, [0.06, 0.73, 0.51]],
+    ];
+
+    for (const [gName, modelMat, rgb] of groupStyles) {
+      const m = meshes[gName];
+      if (!m) continue;
+      gl.uniformMatrix4fv(uModel, false, modelMat);
+      gl.bindBuffer(gl.ARRAY_BUFFER, m.posBuf);
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, m.nrmBuf);
+      gl.enableVertexAttribArray(aNrm);
+      gl.vertexAttribPointer(aNrm, 3, gl.FLOAT, false, 0, 0);
+
+      // Draw full group in base color first
+      gl.uniform3f(uColor, rgb[0], rgb[1], rgb[2]);
+      gl.uniform1f(uAlpha, 1.0);
+      gl.drawArrays(gl.TRIANGLES, 0, m.vertCount);
+
+      // Overlay any colliding parts in bright crimson red using polygon offset
+      if (curCollidingNames.size > 0) {
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(-1.5, -1.5);
+        gl.uniform3f(uColor, 0.96, 0.22, 0.22);
+        for (const cname of curCollidingNames) {
+          const span = m.partMap.get(cname);
+          if (span) gl.drawArrays(gl.TRIANGLES, span[0], span[1]);
+        }
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+      }
+    }
+  }
+
+  const kin = vizData.kinematics;
+  function setPose(xUser, thUser, collidingNames) {
+    const xM = xUser * kin.x_to_m;
+    const thRad = thUser * kin.theta_to_rad;
+    const dx = (kin.invert_x ? -1 : 1) * (xM - kin.initial_x_m);
+    const dth = (kin.invert_theta ? -1 : 1) * (thRad - kin.initial_theta_rad);
+
+    curElevMat = mat4Translate(dx * kin.elevator_axis[0], dx * kin.elevator_axis[1], dx * kin.elevator_axis[2]);
+    const rArm = mat4RotateAxisPoint(kin.arm_axis, dth, kin.arm_pivot);
+    curArmMat = mat4Mul(curElevMat, rArm);
+    curCollidingNames = collidingNames || new Set();
+    draw();
+  }
+
+  // Orbit / pan / zoom controls
+  let dragMode = null, lastX = 0, lastY = 0;
+  glCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  glCanvas.addEventListener("mousedown", (e) => {
+    dragMode = (e.button === 2 || e.shiftKey) ? "pan" : "orbit";
+    lastX = e.clientX; lastY = e.clientY;
+  });
+  window.addEventListener("mouseup", () => { dragMode = null; });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragMode) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    if (dragMode === "orbit") {
+      camAz -= dx * 0.008;
+      camEl = Math.max(-1.52, Math.min(1.52, camEl + dy * 0.008));
+    } else {
+      const scale = camDist * 0.0018;
+      const rx = -Math.sin(camAz), ry = Math.cos(camAz);
+      camTarget[0] -= dx * scale * rx;
+      camTarget[1] -= dx * scale * ry;
+      camTarget[2] += dy * scale;
+    }
+    draw();
+  });
+  glCanvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    camDist = Math.max(diag * 0.3, Math.min(diag * 6, camDist * (1 + Math.sign(e.deltaY) * 0.1)));
+    draw();
+  }, { passive: false });
+
+  document.querySelectorAll("[data-view]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const v = btn.getAttribute("data-view");
+      camTarget = center0.slice();
+      camDist = diag * 1.45;
+      if (v === "iso") { camAz = 0.65; camEl = 0.32; }
+      else if (v === "side") { camAz = 0.0; camEl = 0.02; }
+      else if (v === "front") { camAz = Math.PI / 2; camEl = 0.02; }
+      else if (v === "top") { camAz = 0.0; camEl = 1.50; }
+      draw();
+    });
+  });
+  window.addEventListener("resize", draw);
+
+  return { setPose, draw };
+}
+
+const visualizer3D = createWebGLVisualizer(document.getElementById("glCanvas"), VIZ);
+
+// =============================================================================
+// Event Wiring
+// =============================================================================
+function canvasEventToCell(e) {
+  const rect = canvas.getBoundingClientRect();
+  const sx = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const sy = (e.clientY - rect.top) * (canvas.height / rect.height);
+  if (sx < PAD.left || sx > PAD.left + plotW || sy < PAD.top || sy > PAD.top + plotH) return null;
+  const it = Math.min(nt - 1, Math.max(0, Math.floor(((sx - PAD.left) / plotW) * nt)));
+  const ix = Math.min(nx - 1, Math.max(0, nx - 1 - Math.floor(((sy - PAD.top) / plotH) * nx)));
+  return { ix, it };
+}
+
+canvas.addEventListener("mousemove", (e) => {
+  if (animPlaying) return;
+  hoverCell = canvasEventToCell(e);
+  if (hoverCell) showPose(hoverCell);
+  render2D();
+});
+
+canvas.addEventListener("mouseleave", () => {
+  if (animPlaying) return;
+  hoverCell = null;
+  if (lockedCell) showPose(lockedCell);
+  render2D();
+});
+
+canvas.addEventListener("click", (e) => {
+  const cell = canvasEventToCell(e);
+  if (!cell) return;
+  if (pathMode) {
+    if (!pathStart || pathGoal) {
+      pathStart = cell;
+      pathGoal = null;
+      minimalWaypoints = null;
+    } else {
+      pathGoal = cell;
+    }
+    lockedCell = cell;
+    updatePath();
+    showPose(cell);
+  } else {
+    stopAnimation();
+    lockedCell = cell;
+    showPose(cell);
+  }
+  render2D();
+});
+
+xSlider.addEventListener("input", () => {
+  stopAnimation();
+  lockedCell = { ix: parseInt(xSlider.value, 10), it: parseInt(thSlider.value, 10) };
+  showPose(lockedCell);
+  render2D();
+});
+thSlider.addEventListener("input", () => {
+  stopAnimation();
+  lockedCell = { ix: parseInt(xSlider.value, 10), it: parseInt(thSlider.value, 10) };
+  showPose(lockedCell);
+  render2D();
+});
+
+marginSlider.addEventListener("input", () => {
+  liveMargin = parseFloat(marginSlider.value);
+  marginValue.textContent = liveMargin.toFixed(3);
+  heatmapDirty = true;
+  if (pathStart && pathGoal) updatePath();
+  showPose(hoverCell || lockedCell);
+  render2D();
+});
+
+document.getElementById("pathModeBtn").addEventListener("click", (e) => {
+  pathMode = !pathMode;
+  e.target.textContent = pathMode ? "Path Planner: On" : "Path Planner: Off";
+  e.target.classList.toggle("active", pathMode);
+  if (pathMode && !pathStart) updatePath();
+});
+
+document.getElementById("playPathBtn").addEventListener("click", (e) => {
+  if (!minimalWaypoints || minimalWaypoints.length < 2) return;
+  if (animPlaying) {
+    stopAnimation();
+    showPose(lockedCell);
+    render2D();
+  } else {
+    animPlaying = true;
+    animFrac = 0;
+    lastAnimTs = 0;
+    e.target.textContent = "⏸ Pause";
+    e.target.classList.add("active");
+    animRaf = requestAnimationFrame(tickAnimation);
+  }
+});
+
+document.getElementById("clearPathBtn").addEventListener("click", () => {
+  stopAnimation();
+  pathStart = null;
+  pathGoal = null;
+  minimalWaypoints = null;
+  document.getElementById("pathInfo").innerHTML = "Path cleared.";
+  document.getElementById("wpList").innerHTML = "";
+  document.getElementById("copyWpBtn").style.display = "none";
+  document.getElementById("playPathBtn").disabled = true;
+  document.getElementById("pathBadge").innerHTML = "";
+  render2D();
+});
+
+document.getElementById("copyWpBtn").addEventListener("click", () => {
+  if (!minimalWaypoints) return;
+  const arr = minimalWaypoints.map(w => ({
+    x: Number(xs[w.ix].toFixed(4)),
+    theta: Number(thetas[w.it].toFixed(3)),
+  }));
+  const txt = JSON.stringify({ units: { x: DATA.units.x, theta: DATA.units.theta }, waypoints: arr }, null, 2);
+  navigator.clipboard.writeText(txt).then(() => {
+    const btn = document.getElementById("copyWpBtn");
+    btn.textContent = "Copied!";
+    setTimeout(() => { btn.textContent = "Copy JSON"; }, 1200);
+  });
+});
+
+const clearFilterBtn = document.getElementById("clearFilterBtn");
+clearFilterBtn.addEventListener("click", () => {
+  filterPairId = null;
+  clearFilterBtn.style.display = "none";
+  document.querySelectorAll(".pair-item").forEach(el => el.classList.remove("selected"));
+  heatmapDirty = true;
+  if (pathStart && pathGoal) updatePath();
+  render2D();
+});
+
+const pairListEl = document.getElementById("pairList");
+if (DATA.top_colliding_pairs.length === 0) {
+  pairListEl.innerHTML = `<div class="hint">No collisions detected across the swept range!</div>`;
+} else {
+  for (const item of DATA.top_colliding_pairs.slice(0, 25)) {
+    const div = document.createElement("div");
+    div.className = "pair-item";
+    div.innerHTML = `<span>${item.pair}</span><strong>${(item.fraction * 100).toFixed(1)}%</strong>`;
+    div.addEventListener("click", () => {
+      if (filterPairId === item.pair_id) {
+        filterPairId = null;
+        div.classList.remove("selected");
+        clearFilterBtn.style.display = "none";
+      } else {
+        filterPairId = item.pair_id;
+        document.querySelectorAll(".pair-item").forEach(el => el.classList.remove("selected"));
+        div.classList.add("selected");
+        clearFilterBtn.style.display = "inline-block";
+      }
+      heatmapDirty = true;
+      if (pathStart && pathGoal) updatePath();
+      render2D();
+    });
+    pairListEl.appendChild(div);
+  }
+}
+
+showPose(lockedCell);
+render2D();
+</script>
+</body>
+</html>
+"""
+
+
+def write_html(
+    result: SweepResult,
+    units: UnitsConfig,
+    path: str | Path,
+    *,
+    model: RobotModel | None = None,
+    ignore_parts: list[str] | None = None,
+) -> Path:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload = build_json_payload(result, units)
+    viz_payload = (
+        build_visualizer_payload(model, units, ignore_parts=ignore_parts)
+        if model is not None
+        else None
+    )
+    html = _HTML_TEMPLATE.replace(
+        "__PAYLOAD_JSON__", json.dumps(payload, separators=(",", ":"))
+    ).replace(
+        "__VIZ_JSON__", json.dumps(viz_payload, separators=(",", ":"))
+    )
+    out.write_text(html, encoding="utf-8")
+    return out
+
+
+def export_all_outputs(
+    result: SweepResult,
+    units: UnitsConfig,
+    output_dir: str | Path,
+    prefix: str = "collision_map",
+    *,
+    model: RobotModel | None = None,
+    ignore_parts: list[str] | None = None,
+    do_png: bool = True,
+    do_html: bool = True,
+    do_csv: bool = True,
+    do_json: bool = True,
+) -> dict[str, Path]:
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: dict[str, Path] = {}
+    if do_png:
+        written["png"] = write_png(result, units, out_dir / f"{prefix}.png")
+    if do_html:
+        written["html"] = write_html(
+            result,
+            units,
+            out_dir / f"{prefix}.html",
+            model=model,
+            ignore_parts=ignore_parts,
+        )
+    if do_csv:
+        written["csv"] = write_csv(result, units, out_dir / f"{prefix}.csv")
+    if do_json:
+        written["json"] = write_json(result, units, out_dir / f"{prefix}.json")
+    return written
