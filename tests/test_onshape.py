@@ -269,3 +269,74 @@ def test_inspect_and_load_onshape_assembly(tmp_path: Path) -> None:
     model2, _ = load_onshape_model(cfg, client=client)
     assert len(model2.parts) == 5
     assert client.stl_downloads == 4
+
+
+def _box_tessellated_body(part_id: str, extents=(0.1, 0.1, 0.1)) -> dict:
+    mesh = trimesh.creation.box(extents=extents)
+    facets = []
+    for tri in mesh.triangles:
+        facets.append(
+            {
+                "vertices": [
+                    {"x": float(v[0]), "y": float(v[1]), "z": float(v[2])}
+                    for v in tri
+                ]
+            }
+        )
+    return {"id": part_id, "faces": [{"facets": facets}]}
+
+
+class _BatchedFakeOnshapeClient(_FakeOnshapeClient):
+    def __init__(self, assembly_json: dict, mate_values: list[dict]) -> None:
+        super().__init__(assembly_json, mate_values)
+        self.partstudio_batch_calls = 0
+        self.single_part_tess_calls = 0
+
+    def download_partstudio_tessellated_faces(self, *, eid: str, **kwargs) -> dict:
+        self.partstudio_batch_calls += 1
+        if eid == "ps_ch":
+            return {
+                "bodies": [
+                    _box_tessellated_body("P_FRAME"),
+                    _box_tessellated_body("P_BUMPER"),
+                ]
+            }
+        if eid == "ps1":
+            return {
+                "bodies": [
+                    _box_tessellated_body("P_ELEV"),
+                    _box_tessellated_body("P_ARM"),
+                ]
+            }
+        return {"bodies": []}
+
+    def download_part_tessellated_faces(self, *, part_id: str, **kwargs) -> dict:
+        self.single_part_tess_calls += 1
+        return {"bodies": [_box_tessellated_body(part_id)]}
+
+
+def test_batched_partstudio_tessellatedfaces_export(tmp_path: Path) -> None:
+    asm, mvs = _sample_assembly_payload()
+    client = _BatchedFakeOnshapeClient(asm, mvs)
+
+    cfg = AppConfig(source="onshape")
+    cfg.onshape.url = "https://cad.onshape.com/documents/a1b2/w/c3d4/e/e5f6"
+    cfg.onshape.cache_dir = str(tmp_path / "cache_batch")
+    cfg.onshape.batch_partstudio_export = True
+
+    # 4 unique parts live in 2 Part Studios (ps_ch: P_FRAME+P_BUMPER, ps1: P_ELEV+P_ARM)
+    # -> Only 2 batched API calls total, 0 STL downloads!
+    model1, _ = load_onshape_model(cfg, client=client)
+    assert len(model1.parts) == 5
+    assert client.partstudio_batch_calls == 2
+    assert client.single_part_tess_calls == 0
+    assert client.stl_downloads == 0
+    for p in model1.parts:
+        assert len(p.mesh.faces) == 12
+
+    # Second load hits disk cache -> 0 new API calls!
+    model2, _ = load_onshape_model(cfg, client=client)
+    assert len(model2.parts) == 5
+    assert client.partstudio_batch_calls == 2
+    assert client.stl_downloads == 0
+

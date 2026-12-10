@@ -82,6 +82,7 @@ class OnshapeSourceConfig:
     include_hidden: bool = False
     include_standard_content: bool = False
     cache_dir: str = ".onshape_cache"
+    batch_partstudio_export: bool = True
     stl_angle_tolerance: float = 0.1
     stl_chord_tolerance: float = 0.002
     # Optional explicit grouping overrides (substring/glob patterns matched against full occurrence name)

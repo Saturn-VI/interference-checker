@@ -196,6 +196,62 @@ class OnshapeClient:
             # Some read-only / version contexts may not return matevalues; caller falls back to 0.
             return []
 
+    def download_partstudio_tessellated_faces(
+        self,
+        *,
+        did: str,
+        wvm: str,
+        wvmid: str,
+        eid: str,
+        configuration: str | None = None,
+        link_document_id: str | None = None,
+        angle_tolerance: float = 0.1,
+        chord_tolerance: float = 0.002,
+    ) -> dict[str, Any]:
+        """Batch-fetch tessellated faces for all parts in a Part Studio in 1 API call (no 307 redirect)."""
+        path = f"/api/v6/partstudios/d/{did}/{wvm}/{wvmid}/e/{eid}/tessellatedfaces"
+        params: dict[str, Any] = {
+            "angleTolerance": angle_tolerance,
+            "chordTolerance": chord_tolerance,
+            "outputVertexNormals": "false",
+            "outputFacetNormals": "false",
+            "outputFaceAppearances": "false",
+        }
+        if configuration:
+            params["configuration"] = configuration
+        if link_document_id and link_document_id != did:
+            params["linkDocumentId"] = link_document_id
+        return self._request("GET", path, params=params, accept="application/json").json()
+
+    def download_part_tessellated_faces(
+        self,
+        *,
+        did: str,
+        wvm: str,
+        wvmid: str,
+        eid: str,
+        part_id: str,
+        configuration: str | None = None,
+        link_document_id: str | None = None,
+        angle_tolerance: float = 0.1,
+        chord_tolerance: float = 0.002,
+    ) -> dict[str, Any]:
+        """Fetch tessellated faces for a single part in 1 API call (no 307 redirect)."""
+        encoded_pid = quote(part_id, safe="")
+        path = f"/api/v6/parts/d/{did}/{wvm}/{wvmid}/e/{eid}/partid/{encoded_pid}/tessellatedfaces"
+        params: dict[str, Any] = {
+            "angleTolerance": angle_tolerance,
+            "chordTolerance": chord_tolerance,
+            "outputVertexNormals": "false",
+            "outputFacetNormals": "false",
+            "outputFaceAppearances": "false",
+        }
+        if configuration:
+            params["configuration"] = configuration
+        if link_document_id and link_document_id != did:
+            params["linkDocumentId"] = link_document_id
+        return self._request("GET", path, params=params, accept="application/json").json()
+
     def download_part_stl(
         self,
         *,
@@ -875,6 +931,77 @@ def inspect_onshape_assembly(
     )
 
 
+def _tessellated_body_to_trimesh(
+    body: dict[str, Any],
+    fallback_points: list[Any] | None = None,
+) -> trimesh.Trimesh:
+    """Convert an Onshape tessellatedfaces body JSON object into a `trimesh.Trimesh` (meters)."""
+    raw_pts = body.get("facetPoints") or fallback_points or []
+    indexed_verts: list[tuple[float, float, float]] = []
+    if raw_pts:
+        if isinstance(raw_pts[0], dict):
+            indexed_verts = [
+                (float(p["x"]), float(p["y"]), float(p["z"])) for p in raw_pts
+            ]
+        elif isinstance(raw_pts[0], (list, tuple)):
+            indexed_verts = [
+                (float(p[0]), float(p[1]), float(p[2])) for p in raw_pts
+            ]
+        else:
+            # Flat [x0, y0, z0, x1, y1, z1, ...]
+            arr = np.asarray(raw_pts, dtype=np.float64).reshape(-1, 3)
+            indexed_verts = [tuple(row) for row in arr]
+
+    tri_verts: list[tuple[float, float, float]] = []
+    tri_indices: list[tuple[int, int, int]] = []
+
+    for face in body.get("faces", []):
+        for facet in face.get("facets", []):
+            verts = facet.get("vertices")
+            if verts and len(verts) == 3:
+                for v in verts:
+                    if isinstance(v, dict):
+                        tri_verts.append((float(v["x"]), float(v["y"]), float(v["z"])))
+                    else:
+                        tri_verts.append((float(v[0]), float(v[1]), float(v[2])))
+            else:
+                idxs = facet.get("indices")
+                if idxs and len(idxs) == 3 and indexed_verts:
+                    tri_indices.append((int(idxs[0]), int(idxs[1]), int(idxs[2])))
+
+    if tri_verts:
+        v_arr = np.asarray(tri_verts, dtype=np.float64)
+        f_arr = np.arange(len(v_arr), dtype=np.int64).reshape(-1, 3)
+        return trimesh.Trimesh(vertices=v_arr, faces=f_arr, process=True)
+    if tri_indices and indexed_verts:
+        v_arr = np.asarray(indexed_verts, dtype=np.float64)
+        f_arr = np.asarray(tri_indices, dtype=np.int64)
+        return trimesh.Trimesh(vertices=v_arr, faces=f_arr, process=True)
+    return trimesh.Trimesh()
+
+
+def _parse_tessellated_bodies(payload: Any) -> dict[str, trimesh.Trimesh]:
+    """Parse an Onshape `/tessellatedfaces` JSON response into `{part_id: Trimesh}`."""
+    if isinstance(payload, dict):
+        bodies = payload.get("bodies", [])
+        shared_pts = payload.get("facetPoints")
+    elif isinstance(payload, list):
+        bodies = payload
+        shared_pts = None
+    else:
+        return {}
+
+    out: dict[str, trimesh.Trimesh] = {}
+    for body in bodies:
+        bid = str(body.get("id", ""))
+        if not bid:
+            continue
+        mesh = _tessellated_body_to_trimesh(body, shared_pts)
+        if len(mesh.faces) > 0:
+            out[bid] = mesh
+    return out
+
+
 def _stl_cache_path(
     cache_dir: Path,
     occ: LeafOccurrence,
@@ -929,11 +1056,108 @@ def load_onshape_model(
             unique_jobs[cpath] = occ
 
     total_unique = len(unique_jobs)
+    done_count = 0
 
-    def _fetch_one(cpath: Path, occ: LeafOccurrence) -> tuple[Path, str, trimesh.Trimesh]:
+    # 1) Load any parts already present in the disk cache (0 API calls).
+    uncached_jobs: dict[Path, LeafOccurrence] = {}
+    for cpath, occ in unique_jobs.items():
         if cpath.is_file():
             raw = cpath.read_bytes()
+            loaded = trimesh.load(io.BytesIO(raw), file_type="stl")
+            if isinstance(loaded, trimesh.Scene):
+                geoms = [g for g in loaded.geometry.values() if isinstance(g, trimesh.Trimesh)]
+                mesh = trimesh.util.concatenate(geoms) if geoms else trimesh.Trimesh()
+            else:
+                mesh = loaded
+            mesh_cache[cpath] = mesh
+            done_count += 1
+            if progress_callback is not None:
+                progress_callback(done_count, total_unique, occ.instance_name)
         else:
+            uncached_jobs[cpath] = occ
+
+    # 2) Batch-fetch uncached parts grouped by Part Studio via /tessellatedfaces
+    #    (1 API call per Part Studio, no 307 redirects — ~5x-100x fewer API calls than per-part STL).
+    can_batch = (
+        config.onshape.batch_partstudio_export
+        and hasattr(api, "download_partstudio_tessellated_faces")
+        and hasattr(api, "download_part_tessellated_faces")
+    )
+    fallback_stl_jobs: dict[Path, LeafOccurrence] = {}
+
+    if uncached_jobs and can_batch:
+        by_studio: dict[tuple[str, str, str, str, str | None], list[tuple[Path, LeafOccurrence]]] = defaultdict(list)
+        for cpath, occ in uncached_jobs.items():
+            studio_key = (occ.did, occ.wvm, occ.wvmid, occ.eid, occ.configuration)
+            by_studio[studio_key].append((cpath, occ))
+
+        def _fetch_studio(
+            studio_key: tuple[str, str, str, str, str | None],
+            items: list[tuple[Path, LeafOccurrence]],
+        ) -> tuple[list[tuple[Path, str, trimesh.Trimesh]], list[tuple[Path, LeafOccurrence]]]:
+            did, wvm, wvmid, eid, cfg = studio_key
+            resolved: list[tuple[Path, str, trimesh.Trimesh]] = []
+            missing: list[tuple[Path, LeafOccurrence]] = []
+            try:
+                if len(items) == 1:
+                    _, single_occ = items[0]
+                    payload = api.download_part_tessellated_faces(
+                        did=did,
+                        wvm=wvm,
+                        wvmid=wvmid,
+                        eid=eid,
+                        part_id=single_occ.part_id,
+                        configuration=cfg,
+                        link_document_id=ref.did,
+                        angle_tolerance=config.onshape.stl_angle_tolerance,
+                        chord_tolerance=config.onshape.stl_chord_tolerance,
+                    )
+                else:
+                    payload = api.download_partstudio_tessellated_faces(
+                        did=did,
+                        wvm=wvm,
+                        wvmid=wvmid,
+                        eid=eid,
+                        configuration=cfg,
+                        link_document_id=ref.did,
+                        angle_tolerance=config.onshape.stl_angle_tolerance,
+                        chord_tolerance=config.onshape.stl_chord_tolerance,
+                    )
+                bodies = _parse_tessellated_bodies(payload)
+            except Exception:
+                return [], items
+
+            for cpath, occ in items:
+                mesh = bodies.get(occ.part_id)
+                if mesh is not None and len(mesh.faces) > 0:
+                    buf = io.BytesIO()
+                    mesh.export(buf, file_type="stl")
+                    cpath.write_bytes(buf.getvalue())
+                    resolved.append((cpath, occ.instance_name, mesh))
+                else:
+                    missing.append((cpath, occ))
+            return resolved, missing
+
+        workers = min(5, max(1, len(by_studio)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(_fetch_studio, sk, items) for sk, items in by_studio.items()
+            ]
+            for fut in as_completed(futures):
+                resolved, missing = fut.result()
+                for cpath, inst_name, mesh in resolved:
+                    mesh_cache[cpath] = mesh
+                    done_count += 1
+                    if progress_callback is not None:
+                        progress_callback(done_count, total_unique, inst_name)
+                for cpath, occ in missing:
+                    fallback_stl_jobs[cpath] = occ
+    else:
+        fallback_stl_jobs = uncached_jobs
+
+    # 3) Per-part STL fallback for any remaining parts (or when batch_partstudio_export=False).
+    if fallback_stl_jobs:
+        def _fetch_one_stl(cpath: Path, occ: LeafOccurrence) -> tuple[Path, str, trimesh.Trimesh]:
             raw = api.download_part_stl(
                 did=occ.did,
                 wvm=occ.wvm,
@@ -946,25 +1170,25 @@ def load_onshape_model(
                 chord_tolerance=config.onshape.stl_chord_tolerance,
             )
             cpath.write_bytes(raw)
+            loaded = trimesh.load(io.BytesIO(raw), file_type="stl")
+            if isinstance(loaded, trimesh.Scene):
+                geoms = [g for g in loaded.geometry.values() if isinstance(g, trimesh.Trimesh)]
+                mesh = trimesh.util.concatenate(geoms) if geoms else trimesh.Trimesh()
+            else:
+                mesh = loaded
+            return cpath, occ.instance_name, mesh
 
-        loaded = trimesh.load(io.BytesIO(raw), file_type="stl")
-        if isinstance(loaded, trimesh.Scene):
-            geoms = [g for g in loaded.geometry.values() if isinstance(g, trimesh.Trimesh)]
-            mesh = trimesh.util.concatenate(geoms) if geoms else trimesh.Trimesh()
-        else:
-            mesh = loaded
-        return cpath, occ.instance_name, mesh
-
-    workers = min(5, max(1, total_unique))
-    done_count = 0
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_fetch_one, cp, oc) for cp, oc in unique_jobs.items()]
-        for fut in as_completed(futures):
-            cpath, inst_name, mesh = fut.result()
-            mesh_cache[cpath] = mesh
-            done_count += 1
-            if progress_callback is not None:
-                progress_callback(done_count, total_unique, inst_name)
+        workers = min(5, max(1, len(fallback_stl_jobs)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(_fetch_one_stl, cp, oc) for cp, oc in fallback_stl_jobs.items()
+            ]
+            for fut in as_completed(futures):
+                cpath, inst_name, mesh = fut.result()
+                mesh_cache[cpath] = mesh
+                done_count += 1
+                if progress_callback is not None:
+                    progress_callback(done_count, total_unique, inst_name)
 
     parts: list[PartMesh] = []
     for occ in active_occurrences:
