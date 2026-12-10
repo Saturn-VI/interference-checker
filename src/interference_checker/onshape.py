@@ -197,6 +197,25 @@ class OnshapeClient:
             params["configuration"] = configuration
         return self._request("GET", path, params=params).json()
 
+    def get_assembly_features(
+        self,
+        *,
+        did: str,
+        wvm: str,
+        wvmid: str,
+        eid: str,
+        configuration: str | None = None,
+        link_document_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch full assembly feature definitions (including mate limits)."""
+        path = f"/api/v6/assemblies/d/{did}/{wvm}/{wvmid}/e/{eid}/features"
+        params: dict[str, Any] = {}
+        if configuration:
+            params["configuration"] = configuration
+        if link_document_id and link_document_id != did:
+            params["linkDocumentId"] = link_document_id
+        return self._request("GET", path, params=params).json()
+
     def get_mate_values(
         self,
         ref: OnshapeDocumentRef,
@@ -326,8 +345,11 @@ class MateInfo:
     world_z_axis: np.ndarray | None = None
     translation_z: float | None = None
     rotation_z: float | None = None
+    limit_min_si: float | None = None
+    limit_max_si: float | None = None
     scope_prefix: tuple[str, ...] = ()
     scope_name: str = "<ROOT>"
+    scope_doc_ref: tuple[str, str, str, str, str | None] | None = None  # (did, wvm, wvmid, eid, cfg)
 
 
 @dataclass
@@ -386,6 +408,119 @@ def _matches_pattern_list(text: str, patterns: list[str]) -> bool:
         if fnmatch(low, p) or p in low:
             return True
     return False
+
+
+_QTY_EXPR_RE = re.compile(
+    r"^\s*(?P<num>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?P<unit>[A-Za-z°\"]*)\s*$"
+)
+
+_EXPR_UNIT_MAP: dict[str, tuple[str, str]] = {
+    "m": ("prismatic", "m"),
+    "meter": ("prismatic", "m"),
+    "meters": ("prismatic", "m"),
+    "cm": ("prismatic", "cm"),
+    "centimeter": ("prismatic", "cm"),
+    "centimeters": ("prismatic", "cm"),
+    "mm": ("prismatic", "mm"),
+    "millimeter": ("prismatic", "mm"),
+    "millimeters": ("prismatic", "mm"),
+    "in": ("prismatic", "in"),
+    "inch": ("prismatic", "in"),
+    "inches": ("prismatic", "in"),
+    '"': ("prismatic", "in"),
+    "ft": ("prismatic", "ft"),
+    "foot": ("prismatic", "ft"),
+    "feet": ("prismatic", "ft"),
+    "deg": ("revolute", "deg"),
+    "degree": ("revolute", "deg"),
+    "degrees": ("revolute", "deg"),
+    "°": ("revolute", "deg"),
+    "rad": ("revolute", "rad"),
+    "radian": ("revolute", "rad"),
+    "radians": ("revolute", "rad"),
+}
+
+
+def _unwrap_btm(obj: dict[str, Any]) -> dict[str, Any]:
+    """Handle both Onshape v6 flat BTM objects and v1 `{"message": {...}}` wrappers."""
+    inner = obj.get("message")
+    return inner if isinstance(inner, dict) else obj
+
+
+def _parse_btm_nullable_quantity_si(param: dict[str, Any], kind: JointKind) -> float | None:
+    """Parse an Onshape BTMParameterNullableQuantity parameter into SI (meters or radians)."""
+    msg = _unwrap_btm(param)
+    if msg.get("isNull") is True:
+        return None
+    expr = str(msg.get("expression") or "").strip()
+    null_val = str(msg.get("nullValue") or "").strip()
+    if not expr and null_val:
+        return None
+
+    # 1) Prefer exact numeric expression with explicit unit (e.g. "-25 in", "180 deg", "0 mm")
+    if expr:
+        m = _QTY_EXPR_RE.match(expr)
+        if m:
+            num = float(m.group("num"))
+            u_raw = m.group("unit").strip().lower()
+            if u_raw in _EXPR_UNIT_MAP:
+                u_kind, norm_unit = _EXPR_UNIT_MAP[u_raw]
+                if u_kind == kind:
+                    return joint_to_si(num, norm_unit, kind)
+            elif not u_raw:
+                # Bare "0" or unitless number -> use parameter's units field if present, else SI
+                u_param = str(msg.get("units") or "").strip().lower()
+                if u_param in _EXPR_UNIT_MAP and _EXPR_UNIT_MAP[u_param][0] == kind:
+                    return joint_to_si(num, _EXPR_UNIT_MAP[u_param][1], kind)
+                return num
+
+    # 2) Fallback to evaluated numeric `value` + `units` (covers expressions like `#max_travel`)
+    val = msg.get("value")
+    if val is None:
+        return None
+    fval = float(val)
+    u_param = str(msg.get("units") or "").strip().lower()
+    if u_param in _EXPR_UNIT_MAP and _EXPR_UNIT_MAP[u_param][0] == kind:
+        return joint_to_si(fval, _EXPR_UNIT_MAP[u_param][1], kind)
+    # In Onshape v6, empty `units` on an evaluated quantity means SI (meters / radians)
+    return fval
+
+
+def _extract_mate_limits_from_features(features_payload: dict[str, Any]) -> dict[str, tuple[float | None, float | None]]:
+    """Extract `{featureId: (limit_min_si, limit_max_si)}` from an Onshape `/features` response."""
+    limits_by_id: dict[str, tuple[float | None, float | None]] = {}
+    for raw_feat in features_payload.get("features", []):
+        feat = _unwrap_btm(raw_feat)
+        fid = str(feat.get("featureId") or feat.get("id") or "")
+        if not fid:
+            continue
+        params = feat.get("parameters") or []
+        by_pid: dict[str, dict[str, Any]] = {}
+        for raw_p in params:
+            pmsg = _unwrap_btm(raw_p)
+            pid = str(pmsg.get("parameterId") or "")
+            if pid:
+                by_pid[pid] = pmsg
+
+        enabled_p = by_pid.get("limitsEnabled")
+        if not enabled_p or not bool(enabled_p.get("value", False)):
+            continue
+
+        mate_type_p = by_pid.get("mateType")
+        mt = str(mate_type_p.get("value") or "").upper() if mate_type_p else ""
+
+        # Determine whether to read linear (limitZMin/Max) or angular (limitAxialZMin/Max)
+        if mt == "SLIDER" or ("limitZMin" in by_pid or "limitZMax" in by_pid) and mt != "REVOLUTE":
+            lmin = _parse_btm_nullable_quantity_si(by_pid["limitZMin"], "prismatic") if "limitZMin" in by_pid else None
+            lmax = _parse_btm_nullable_quantity_si(by_pid["limitZMax"], "prismatic") if "limitZMax" in by_pid else None
+            if lmin is not None or lmax is not None:
+                limits_by_id[fid] = (lmin, lmax)
+        elif mt in ("REVOLUTE", "CYLINDRICAL", "") and ("limitAxialZMin" in by_pid or "limitAxialZMax" in by_pid):
+            lmin = _parse_btm_nullable_quantity_si(by_pid["limitAxialZMin"], "revolute") if "limitAxialZMin" in by_pid else None
+            lmax = _parse_btm_nullable_quantity_si(by_pid["limitAxialZMax"], "revolute") if "limitAxialZMax" in by_pid else None
+            if lmin is not None or lmax is not None:
+                limits_by_id[fid] = (lmin, lmax)
+    return limits_by_id
 
 
 def _find_mate_by_name(mates: list[MateInfo], query: str, preferred_types: set[str]) -> MateInfo | None:
@@ -486,7 +621,10 @@ def _parse_assembly_structure(
     mate_group_links: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
 
     def _collect_features(
-        asm_obj: dict[str, Any], prefix: tuple[str, ...], name_prefix: list[str]
+        asm_obj: dict[str, Any],
+        prefix: tuple[str, ...],
+        name_prefix: list[str],
+        scope_doc_ref: tuple[str, str, str, str, str | None],
     ) -> None:
         scope_label = " / ".join(name_prefix) if name_prefix else "<ROOT>"
         for feat in asm_obj.get("features", []):
@@ -545,6 +683,7 @@ def _parse_assembly_structure(
                         ),
                         scope_prefix=prefix,
                         scope_name=scope_label,
+                        scope_doc_ref=scope_doc_ref,
                     )
                 )
             elif ftype == "mateGroup" and not suppressed:
@@ -556,8 +695,13 @@ def _parse_assembly_structure(
                 for i in range(len(group_occs) - 1):
                     mate_group_links.append((group_occs[i], group_occs[i + 1]))
 
-    def _walk(asm_obj: dict[str, Any], path_prefix: tuple[str, ...], name_prefix: list[str]) -> None:
-        _collect_features(asm_obj, path_prefix, name_prefix)
+    def _walk(
+        asm_obj: dict[str, Any],
+        path_prefix: tuple[str, ...],
+        name_prefix: list[str],
+        scope_doc_ref: tuple[str, str, str, str, str | None],
+    ) -> None:
+        _collect_features(asm_obj, path_prefix, name_prefix, scope_doc_ref)
 
         for inst in asm_obj.get("instances", []):
             if inst.get("suppressed", False):
@@ -571,11 +715,15 @@ def _parse_assembly_structure(
             if inst_type == "Assembly":
                 did = inst.get("documentId", "")
                 dmv = inst.get("documentMicroversion", "")
+                dv = inst.get("documentVersion", "")
                 eid = inst.get("elementId", "")
                 cfg = inst.get("fullConfiguration") or inst.get("configuration") or ""
                 sub = sub_by_exact.get((did, dmv, eid, cfg)) or sub_by_de.get((did, eid))
                 if sub is not None:
-                    _walk(sub, cur_path, cur_names)
+                    sub_wvm = "m" if dmv else ("v" if dv else "m")
+                    sub_wvmid = dmv or dv or str(root.get("documentMicroversion", ""))
+                    sub_cfg = None if cfg in ("", "default") else cfg
+                    _walk(sub, cur_path, cur_names, (did, sub_wvm, sub_wvmid, eid, sub_cfg))
             elif inst_type == "Part":
                 occ = occ_map.get(cur_path)
                 if occ is None:
@@ -624,7 +772,14 @@ def _parse_assembly_structure(
                     )
                 )
 
-    _walk(root, (), [])
+    root_doc_ref = (
+        str(root.get("documentId", "")),
+        "m",
+        str(root.get("documentMicroversion", "")),
+        str(root.get("elementId", "")),
+        None,
+    )
+    _walk(root, (), [], root_doc_ref)
     return leaves, mates, occ_transforms, mate_group_links
 
 
@@ -988,9 +1143,60 @@ def _resolve_kinematics(
     )
 
 
+def _populate_mate_limits(
+    mates: list[MateInfo],
+    ref: OnshapeDocumentRef,
+    client: Any,
+    *,
+    configuration: str | None = None,
+    max_depth: int = 1,
+) -> None:
+    """Populate `limit_min_si` / `limit_max_si` on movable mates via `/assemblies/.../features`.
+
+    Only queries root + unique direct (depth <= max_depth) subassemblies that contain movable
+    mates, keeping API call overhead tiny (~1-5 calls total) while skipping deep vendor gearboxes.
+    """
+    if not hasattr(client, "get_assembly_features"):
+        return
+
+    targets: dict[tuple[str, str, str, str, str | None], list[MateInfo]] = defaultdict(list)
+    for m in mates:
+        if m.suppressed or len(m.scope_prefix) > max_depth:
+            continue
+        if m.mate_type.upper() not in ("SLIDER", "REVOLUTE", "CYLINDRICAL"):
+            continue
+        if len(m.scope_prefix) == 0:
+            key = (ref.did, ref.wvm, ref.wvmid, ref.eid, configuration)
+        elif m.scope_doc_ref is not None and m.scope_doc_ref[0] and m.scope_doc_ref[2] and m.scope_doc_ref[3]:
+            key = m.scope_doc_ref
+        else:
+            continue
+        targets[key].append(m)
+
+    for (did, wvm, wvmid, eid, cfg), scope_mates in targets.items():
+        try:
+            feats_json = client.get_assembly_features(
+                did=did,
+                wvm=wvm,
+                wvmid=wvmid,
+                eid=eid,
+                configuration=cfg,
+                link_document_id=ref.did,
+            )
+            limits_by_id = _extract_mate_limits_from_features(feats_json)
+        except Exception:
+            continue
+        for m in scope_mates:
+            lim = limits_by_id.get(m.mate_id)
+            if lim is not None:
+                m.limit_min_si, m.limit_max_si = lim
+
+
 def inspect_onshape_assembly(
     config: AppConfig,
     client: OnshapeClient | None = None,
+    *,
+    fetch_mate_limits: bool = False,
 ) -> AssemblyInspection:
     """Fetch assembly metadata + mates from Onshape without downloading STL meshes."""
     if not config.onshape.url:
@@ -1013,6 +1219,14 @@ def inspect_onshape_assembly(
         include_hidden=config.onshape.include_hidden,
         include_standard_content=config.onshape.include_standard_content,
     )
+
+    if fetch_mate_limits:
+        _populate_mate_limits(
+            mates,
+            ref,
+            api,
+            configuration=config.onshape.configuration,
+        )
 
     j1_pref = (
         {"REVOLUTE", "CYLINDRICAL"}

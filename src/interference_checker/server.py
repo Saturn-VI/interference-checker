@@ -413,7 +413,7 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
         cfg.onshape.arm_mate = joint2Mate
 
         try:
-            insp = inspect_onshape_assembly(cfg, client=client)
+            insp = inspect_onshape_assembly(cfg, client=client, fetch_mate_limits=True)
         except (OnshapeAPIError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -425,21 +425,45 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
             if mt not in ("SLIDER", "REVOLUTE", "CYLINDRICAL"):
                 continue
             kind = "prismatic" if mt == "SLIDER" else "revolute"
+            unit = "in" if kind == "prismatic" else "deg"
             val_display = None
             if kind == "prismatic" and m.translation_z is not None:
-                val_display = round(si_to_joint(m.translation_z, "in", "prismatic"), 3)
+                val_display = round(si_to_joint(m.translation_z, unit, "prismatic"), 3)
             elif kind == "revolute" and m.rotation_z is not None:
-                val_display = round(si_to_joint(m.rotation_z, "deg", "revolute"), 2)
+                val_display = round(si_to_joint(m.rotation_z, unit, "revolute"), 2)
+
+            lim_min = (
+                round(si_to_joint(m.limit_min_si, unit, kind), 3)
+                if m.limit_min_si is not None
+                else None
+            )
+            lim_max = (
+                round(si_to_joint(m.limit_max_si, unit, kind), 3)
+                if m.limit_max_si is not None
+                else None
+            )
+            if lim_min is not None and lim_max is not None:
+                range_tag = f" · {lim_min:g}..{lim_max:g} {unit}"
+            elif lim_min is not None:
+                range_tag = f" · ≥{lim_min:g} {unit}"
+            elif lim_max is not None:
+                range_tag = f" · ≤{lim_max:g} {unit}"
+            else:
+                range_tag = ""
+
             movable_mates.append(
                 {
                     "id": m.mate_id,
                     "name": m.name,
                     "scope": m.scope_name,
-                    "label": f"[{m.scope_name}] {m.name} ({mt})",
+                    "scope_path": list(m.scope_prefix),
+                    "label": f"[{m.scope_name}] {m.name} ({mt}{range_tag})",
                     "mate_type": mt,
                     "kind": kind,
                     "value": val_display,
-                    "unit": "in" if kind == "prismatic" else "deg",
+                    "limit_min": lim_min,
+                    "limit_max": lim_max,
+                    "unit": unit,
                     "z_axis": [round(float(v), 4) for v in m.world_z_axis]
                     if m.world_z_axis is not None
                     else None,
@@ -843,6 +867,23 @@ _PANEL_HTML = r"""<!DOCTYPE html>
   .wp-item:hover { border-color: var(--accent); }
   .hint { color: var(--muted); font-size: 11px; line-height: 1.4; }
   .err { color: #fca5a5; background: rgba(239,68,68,0.15); border: 1px solid #ef4444; padding: 7px; border-radius: 6px; font-size: 11px; margin-bottom: 8px; }
+  .sel-row { display: flex; gap: 5px; align-items: center; margin-top: 3px; }
+  .sel-row select { margin-top: 0; flex: 1; min-width: 0; }
+  .pick-btn { padding: 5px 8px; font-size: 11px; white-space: nowrap; flex-shrink: 0; }
+  .pick-banner {
+    background: rgba(56,189,248,0.14);
+    border: 1px solid #38bdf8;
+    border-radius: 6px;
+    padding: 6px 8px;
+    margin-bottom: 8px;
+    font-size: 11px;
+    color: #bae6fd;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .pick-banner button { padding: 3px 7px; font-size: 11px; }
   .hidden { display: none !important; }
   details summary { cursor: pointer; color: var(--muted); font-size: 11px; margin-top: 4px; }
 </style>
@@ -854,6 +895,7 @@ _PANEL_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div id="errBox" class="err hidden"></div>
+  <div id="selBanner" class="pick-banner hidden"></div>
 
   <!-- Auth Card (shown only when OAuth login is required) -->
   <div id="authCard" class="card hidden">
@@ -877,7 +919,10 @@ _PANEL_HTML = r"""<!DOCTYPE html>
     </div>
 
     <label class="fld">Joint 1 (Y-axis: Elevator / Shoulder / Stage 1)
-      <select id="j1Select"><option value="">Loading mates…</option></select>
+      <div class="sel-row">
+        <select id="j1Select"><option value="">Loading mates…</option></select>
+        <button type="button" id="pickJ1Btn" class="pick-btn" title="Click a mate in Onshape's left tree">🎯 Pick</button>
+      </div>
     </label>
     <div class="grid3">
       <label class="fld">Min <input id="q1Min" type="number" step="any" value="0" /></label>
@@ -885,12 +930,15 @@ _PANEL_HTML = r"""<!DOCTYPE html>
       <label class="fld">Steps <input id="q1Steps" type="number" min="5" max="301" value="61" /></label>
     </div>
     <div class="row" style="margin-bottom:8px;">
-      <label class="check-inline"><input type="checkbox" id="inv1" /> Invert Joint 1</label>
+      <label class="check-inline"><input type="checkbox" id="inv1" /> Invert</label>
       <span class="hint" id="j1UnitHint" style="margin-left:auto;">Unit: in</span>
     </div>
 
     <label class="fld">Joint 2 (X-axis: Arm / Elbow / Stage 2)
-      <select id="j2Select"><option value="">Loading mates…</option></select>
+      <div class="sel-row">
+        <select id="j2Select"><option value="">Loading mates…</option></select>
+        <button type="button" id="pickJ2Btn" class="pick-btn" title="Click a mate in Onshape's left tree">🎯 Pick</button>
+      </div>
     </label>
     <div class="grid3">
       <label class="fld">Min <input id="q2Min" type="number" step="any" value="-180" /></label>
@@ -898,7 +946,7 @@ _PANEL_HTML = r"""<!DOCTYPE html>
       <label class="fld">Steps <input id="q2Steps" type="number" min="5" max="721" value="121" /></label>
     </div>
     <div class="row" style="margin-bottom:6px;">
-      <label class="check-inline"><input type="checkbox" id="inv2" /> Invert Joint 2</label>
+      <label class="check-inline"><input type="checkbox" id="inv2" /> Invert</label>
       <span class="hint" id="j2UnitHint" style="margin-left:auto;">Unit: deg</span>
     </div>
 
@@ -963,7 +1011,9 @@ _PANEL_HTML = r"""<!DOCTYPE html>
 <script>
 const QP = new URLSearchParams(window.location.search);
 let sessionToken = sessionStorage.getItem("ic_session_token") || "";
+let matesList = [];
 let matesById = new Map();
+let pickingSlot = null; // null | 1 | 2
 let currentJobId = null;
 let currentViewerUrl = null;
 let DATA = null;
@@ -974,6 +1024,141 @@ let pathMode = false;
 let pathStart = null;
 let pathGoal = null;
 let minimalWps = null;
+
+function getOnshapeOrigin() {
+  const s = (QP.get("server") || "").trim();
+  if (s.startsWith("https://") && s.includes("onshape.com")) {
+    try { return new URL(s).origin; } catch {}
+  }
+  if (document.referrer) {
+    try {
+      const refOrigin = new URL(document.referrer).origin;
+      if (refOrigin.includes("onshape.com")) return refOrigin;
+    } catch {}
+  }
+  return "https://cad.onshape.com";
+}
+
+function initOnshapeClientMessaging() {
+  if (window.parent === window) return;
+  const docId = QP.get("documentId");
+  const wsId = QP.get("workspaceId") || QP.get("wvmId");
+  const elId = QP.get("elementId");
+  if (!docId || !elId) return;
+  const targetOrigin = getOnshapeOrigin();
+  const msg = {
+    documentId: docId,
+    workspaceId: wsId || "",
+    elementId: elId,
+    messageName: "applicationInit",
+  };
+  try { window.parent.postMessage(msg, targetOrigin); } catch {}
+}
+
+function setPickMode(slot) {
+  pickingSlot = (pickingSlot === slot) ? null : slot;
+  const b1 = document.getElementById("pickJ1Btn");
+  const b2 = document.getElementById("pickJ2Btn");
+  b1.classList.toggle("active", pickingSlot === 1);
+  b2.classList.toggle("active", pickingSlot === 2);
+  b1.textContent = pickingSlot === 1 ? "Picking…" : "🎯 Pick";
+  b2.textContent = pickingSlot === 2 ? "Picking…" : "🎯 Pick";
+
+  const banner = document.getElementById("selBanner");
+  if (pickingSlot) {
+    banner.innerHTML = `<span>Click a <strong>Slider</strong> or <strong>Revolute</strong> mate in Onshape's left tree for <strong>Joint ${pickingSlot}</strong>…</span>` +
+      `<button type="button" id="cancelPickBtn">Cancel</button>`;
+    banner.classList.remove("hidden");
+    document.getElementById("cancelPickBtn").addEventListener("click", () => setPickMode(null));
+  } else {
+    banner.classList.add("hidden");
+  }
+}
+
+function collectCandidateTokens(obj, idsOut, namesOut, pathsOut, depth = 0) {
+  if (!obj || depth > 6) return;
+  if (Array.isArray(obj)) {
+    if (obj.length > 0 && obj.every(x => typeof x === "string")) {
+      pathsOut.push(obj);
+    }
+    for (const item of obj) collectCandidateTokens(item, idsOut, namesOut, pathsOut, depth + 1);
+    return;
+  }
+  if (typeof obj !== "object") return;
+  for (const [k, v] of Object.entries(obj)) {
+    const kl = k.toLowerCase();
+    if (typeof v === "string" && v.length > 0) {
+      if (kl.includes("featureid") || kl.includes("nodeid") || kl.includes("mateid") || kl === "id" || kl === "entityid" || kl === "selectionid") {
+        idsOut.push(v);
+      } else if (kl.includes("name") || kl === "label" || kl === "displayname") {
+        namesOut.push(v);
+      }
+    } else if (v && typeof v === "object") {
+      if (kl.includes("path") && Array.isArray(v) && v.every(x => typeof x === "string")) {
+        pathsOut.push(v);
+      }
+      collectCandidateTokens(v, idsOut, namesOut, pathsOut, depth + 1);
+    }
+  }
+}
+
+function matchSelectionToMate(payload) {
+  if (!matesList.length) return null;
+  const ids = [], names = [], paths = [];
+  collectCandidateTokens(payload, ids, names, paths);
+
+  for (const cid of ids) {
+    const idMatches = matesList.filter(m => m.id === cid);
+    if (idMatches.length === 1) return idMatches[0];
+    if (idMatches.length > 1 && paths.length > 0) {
+      for (const p of paths) {
+        const pKey = p.join("/");
+        const scoped = idMatches.find(m => m.scope_path.join("/") === pKey || pKey.startsWith(m.scope_path.join("/")));
+        if (scoped) return scoped;
+      }
+      return idMatches[0];
+    }
+  }
+
+  for (const nm of names) {
+    const low = nm.trim().toLowerCase();
+    const m = matesList.find(item => item.name.toLowerCase() === low);
+    if (m) return m;
+  }
+  return null;
+}
+
+function applyPickedMate(slot, mate) {
+  const sel = document.getElementById(slot === 1 ? "j1Select" : "j2Select");
+  sel.value = mate.id;
+  updateJointDefaults(slot, true);
+  setPickMode(null);
+  const banner = document.getElementById("selBanner");
+  banner.innerHTML = `<span>Selected <strong>${mate.name}</strong> for Joint ${slot} ✓</span>`;
+  banner.classList.remove("hidden");
+  setTimeout(() => { if (!pickingSlot) banner.classList.add("hidden"); }, 2200);
+}
+
+function handleOnshapeSelection(data) {
+  const matched = matchSelectionToMate(data);
+  const banner = document.getElementById("selBanner");
+  if (matched) {
+    if (pickingSlot === 1 || pickingSlot === 2) {
+      applyPickedMate(pickingSlot, matched);
+    } else {
+      banner.innerHTML = `<span>Tree selection: <strong>${matched.name}</strong></span>` +
+        `<span style="display:flex;gap:4px;"><button type="button" id="setSelJ1">Set J1</button><button type="button" id="setSelJ2">Set J2</button></span>`;
+      banner.classList.remove("hidden");
+      document.getElementById("setSelJ1").addEventListener("click", () => applyPickedMate(1, matched));
+      document.getElementById("setSelJ2").addEventListener("click", () => applyPickedMate(2, matched));
+    }
+  } else if (pickingSlot) {
+    banner.innerHTML = `<span>Clicked item isn't a Slider/Revolute mate — click a Slider or Revolute mate in Onshape's left tree.</span>` +
+      `<button type="button" id="cancelPickBtn">Cancel</button>`;
+    banner.classList.remove("hidden");
+    document.getElementById("cancelPickBtn").addEventListener("click", () => setPickMode(null));
+  }
+}
 
 function authHeaders() {
   const h = { "Content-Type": "application/json" };
@@ -1011,22 +1196,78 @@ function contextBody() {
   };
 }
 
-function updateJointDefaults(slot) {
+function updateJointDefaults(slot, autoInvert = true) {
   const sel = document.getElementById(slot === 1 ? "j1Select" : "j2Select");
   const m = matesById.get(sel.value);
   if (!m) return;
   const isPris = m.kind === "prismatic";
   const unit = isPris ? "in" : "deg";
-  const curTxt = m.value !== null ? ` · CAD pos: ${m.value} ${unit}` : "";
-  document.getElementById(slot === 1 ? "j1UnitHint" : "j2UnitHint").textContent = `Unit: ${unit}${curTxt}`;
-  if (isPris) {
-    document.getElementById(slot === 1 ? "q1Min" : "q2Min").value = "0";
-    document.getElementById(slot === 1 ? "q1Max" : "q2Max").value = "30";
-    document.getElementById(slot === 1 ? "q1Steps" : "q2Steps").value = "61";
+  const invEl = document.getElementById(slot === 1 ? "inv1" : "inv2");
+
+  // Auto-invert downward-pointing (-Z) sliders with negative CAD limits (e.g. -25..0 in -> 0..25 in)
+  if (autoInvert) {
+    const looksDownwardNeg =
+      isPris &&
+      m.z_axis &&
+      m.z_axis[2] < -0.5 &&
+      ((m.limit_min !== null && m.limit_min < 0 && (m.limit_max === null || m.limit_max <= 0.01)) ||
+        (m.limit_min === null && m.value !== null && m.value < -0.01));
+    invEl.checked = Boolean(looksDownwardNeg);
+  }
+  const inv = invEl.checked;
+
+  let qMin, qMax, fromLimits = false;
+  if (m.limit_min !== null && m.limit_max !== null) {
+    qMin = inv ? -m.limit_max : m.limit_min;
+    qMax = inv ? -m.limit_min : m.limit_max;
+    fromLimits = true;
+  } else if (m.limit_min !== null) {
+    const base = inv ? -m.limit_min : m.limit_min;
+    qMin = inv ? base - (isPris ? 30 : 180) : base;
+    qMax = inv ? base : base + (isPris ? 30 : 180);
+    fromLimits = true;
+  } else if (m.limit_max !== null) {
+    const base = inv ? -m.limit_max : m.limit_max;
+    qMin = inv ? base : base - (isPris ? 30 : 180);
+    qMax = inv ? base + (isPris ? 30 : 180) : base;
+    fromLimits = true;
   } else {
-    document.getElementById(slot === 1 ? "q1Min" : "q2Min").value = "-180";
-    document.getElementById(slot === 1 ? "q1Max" : "q2Max").value = "180";
-    document.getElementById(slot === 1 ? "q1Steps" : "q2Steps").value = "121";
+    qMin = isPris ? 0 : -180;
+    qMax = isPris ? 30 : 180;
+  }
+  if (qMin > qMax) { const tmp = qMin; qMin = qMax; qMax = tmp; }
+
+  const span = Math.max(1e-3, qMax - qMin);
+  const steps = isPris
+    ? Math.max(21, Math.min(151, Math.round(span / 0.5) + 1))
+    : Math.max(37, Math.min(181, Math.round(span / 3.0) + 1));
+
+  document.getElementById(slot === 1 ? "q1Min" : "q2Min").value = Number(qMin.toFixed(3));
+  document.getElementById(slot === 1 ? "q1Max" : "q2Max").value = Number(qMax.toFixed(3));
+  document.getElementById(slot === 1 ? "q1Steps" : "q2Steps").value = String(steps);
+
+  const curVal = m.value !== null ? (inv ? -m.value : m.value) : null;
+  const limTxt = fromLimits ? `CAD limits: ${Number(qMin.toFixed(2))}..${Number(qMax.toFixed(2))} ${unit}` : `Default range (${unit})`;
+  const posTxt = curVal !== null ? ` · now ${Number(curVal.toFixed(2))} ${unit}` : "";
+  document.getElementById(slot === 1 ? "j1UnitHint" : "j2UnitHint").textContent = `${limTxt}${posTxt}`;
+}
+
+function flipSlotBoundsOnInvert(slot) {
+  const minEl = document.getElementById(slot === 1 ? "q1Min" : "q2Min");
+  const maxEl = document.getElementById(slot === 1 ? "q1Max" : "q2Max");
+  const a = parseFloat(minEl.value), b = parseFloat(maxEl.value);
+  if (!Number.isNaN(a) && !Number.isNaN(b)) {
+    minEl.value = Number((-b).toFixed(3));
+    maxEl.value = Number((-a).toFixed(3));
+  }
+  const sel = document.getElementById(slot === 1 ? "j1Select" : "j2Select");
+  const m = matesById.get(sel.value);
+  if (m) {
+    const unit = m.kind === "prismatic" ? "in" : "deg";
+    const inv = document.getElementById(slot === 1 ? "inv1" : "inv2").checked;
+    const curVal = m.value !== null ? (inv ? -m.value : m.value) : null;
+    const posTxt = curVal !== null ? ` · now ${Number(curVal.toFixed(2))} ${unit}` : "";
+    document.getElementById(slot === 1 ? "j1UnitHint" : "j2UnitHint").textContent = `Range: ${minEl.value}..${maxEl.value} ${unit}${posTxt}`;
   }
 }
 
@@ -1044,13 +1285,14 @@ async function inspectAssembly() {
     const data = await r.json();
     if (!r.ok) throw new Error(data.detail || "Inspect failed");
 
+    matesList = data.movable_mates || [];
     matesById.clear();
     const j1Sel = document.getElementById("j1Select");
     const j2Sel = document.getElementById("j2Select");
     j1Sel.innerHTML = "";
     j2Sel.innerHTML = "";
 
-    for (const m of data.movable_mates) {
+    for (const m of matesList) {
       matesById.set(m.id, m);
       const opt1 = new Option(m.label, m.id);
       const opt2 = new Option(m.label, m.id);
@@ -1102,12 +1344,22 @@ async function initAuth() {
 }
 
 window.addEventListener("message", (ev) => {
-  if (ev.origin !== window.location.origin) return;
-  if (ev.data && ev.data.type === "ic_onshape_auth" && ev.data.sessionToken) {
-    sessionToken = ev.data.sessionToken;
-    sessionStorage.setItem("ic_session_token", sessionToken);
-    document.getElementById("setupCard").classList.remove("hidden");
-    initAuth();
+  // 1) Popup OAuth completion from our own server origin
+  if (ev.origin === window.location.origin) {
+    if (ev.data && ev.data.type === "ic_onshape_auth" && ev.data.sessionToken) {
+      sessionToken = ev.data.sessionToken;
+      sessionStorage.setItem("ic_session_token", sessionToken);
+      document.getElementById("setupCard").classList.remove("hidden");
+      initAuth();
+    }
+    return;
+  }
+  // 2) Onshape Client Messaging selection events from parent *.onshape.com window
+  if (ev.origin && ev.origin.includes("onshape.com") && ev.data) {
+    const mn = String(ev.data.messageName || ev.data.type || "").toUpperCase();
+    if (mn.includes("SELECT")) {
+      handleOnshapeSelection(ev.data);
+    }
   }
 });
 
@@ -1115,8 +1367,12 @@ document.getElementById("oauthLoginBtn").addEventListener("click", () => {
   window.open("/oauth/login", "onshape_oauth", "width=640,height=720");
 });
 document.getElementById("loadUrlBtn").addEventListener("click", inspectAssembly);
-document.getElementById("j1Select").addEventListener("change", () => updateJointDefaults(1));
-document.getElementById("j2Select").addEventListener("change", () => updateJointDefaults(2));
+document.getElementById("j1Select").addEventListener("change", () => updateJointDefaults(1, true));
+document.getElementById("j2Select").addEventListener("change", () => updateJointDefaults(2, true));
+document.getElementById("inv1").addEventListener("change", () => flipSlotBoundsOnInvert(1));
+document.getElementById("inv2").addEventListener("change", () => flipSlotBoundsOnInvert(2));
+document.getElementById("pickJ1Btn").addEventListener("click", () => setPickMode(1));
+document.getElementById("pickJ2Btn").addEventListener("click", () => setPickMode(2));
 
 // ---------------- Sweep Execution & Polling ----------------
 document.getElementById("runBtn").addEventListener("click", async () => {
@@ -1503,6 +1759,7 @@ document.getElementById("driveBtn").addEventListener("click", async () => {
   }
 });
 
+initOnshapeClientMessaging();
 initAuth();
 </script>
 </body>

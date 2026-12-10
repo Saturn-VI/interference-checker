@@ -282,3 +282,69 @@ def test_fastapi_element_right_panel_end_to_end(tmp_path: Path) -> None:
         assert r_pose.status_code == 200, r_pose.text
         assert len(fake_client.set_calls) == 1
         assert len(fake_client.set_calls[0]) == 2
+
+
+def test_mate_limits_extraction_and_inspect_ranges(tmp_path: Path) -> None:
+    """Verify Onshape /features mate limit extraction (both v6 flat and v1 wrapped) & /api/inspect range tags."""
+    from interference_checker.onshape import _extract_mate_limits_from_features
+
+    features_payload = {
+        "features": [
+            {
+                "featureId": "m_slider",
+                "parameters": [
+                    {"parameterId": "mateType", "value": "SLIDER"},
+                    {"parameterId": "limitsEnabled", "value": True},
+                    {"parameterId": "limitZMin", "isNull": False, "expression": "-25 in", "value": 0.0},
+                    {"parameterId": "limitZMax", "isNull": False, "expression": "0 in", "value": 0.0},
+                ],
+            },
+            {
+                "featureId": "m_rev",
+                "parameters": [
+                    {"message": {"parameterId": "mateType", "value": "REVOLUTE"}},
+                    {"message": {"parameterId": "limitsEnabled", "value": True}},
+                    {"message": {"parameterId": "limitAxialZMin", "isNull": False, "expression": "-45 deg", "value": 0.0}},
+                    {"message": {"parameterId": "limitAxialZMax", "isNull": False, "expression": "135 deg", "value": 0.0}},
+                ],
+            },
+            {
+                "featureId": "m_disabled",
+                "parameters": [
+                    {"parameterId": "mateType", "value": "SLIDER"},
+                    {"parameterId": "limitsEnabled", "value": False},
+                    {"parameterId": "limitZMin", "isNull": False, "expression": "0 in", "value": 0.0},
+                    {"parameterId": "limitZMax", "isNull": False, "expression": "10 in", "value": 0.0},
+                ],
+            },
+        ]
+    }
+    lims = _extract_mate_limits_from_features(features_payload)
+    assert "m_disabled" not in lims
+    assert np.isclose(lims["m_slider"][0], -0.635, atol=1e-6)
+    assert np.isclose(lims["m_slider"][1], 0.0, atol=1e-6)
+    assert np.isclose(lims["m_rev"][0], -math.pi / 4.0, atol=1e-6)
+    assert np.isclose(lims["m_rev"][1], 3.0 * math.pi / 4.0, atol=1e-6)
+
+    asm, mvs = _sample_assembly_payload()
+
+    class _LimitsFakeClient(_BatchedFakeOnshapeClient):
+        def get_assembly_features(self, **kwargs):
+            return features_payload
+
+    app = create_app(cache_dir=str(tmp_path / "lim_cache"))
+    client = TestClient(app)
+    with patch("interference_checker.server._make_onshape_client", return_value=_LimitsFakeClient(asm, mvs)):
+        r = client.get(
+            "/api/inspect",
+            params={"documentId": "a1b2c3", "workspaceId": "d4e5f6", "elementId": "112233"},
+        )
+        assert r.status_code == 200, r.text
+        mates = {m["id"]: m for m in r.json()["movable_mates"]}
+        assert mates["m_slider"]["limit_min"] == -25.0
+        assert mates["m_slider"]["limit_max"] == 0.0
+        assert "-25..0 in" in mates["m_slider"]["label"]
+        assert mates["m_rev"]["limit_min"] == -45.0
+        assert mates["m_rev"]["limit_max"] == 135.0
+        assert "-45..135 deg" in mates["m_rev"]["label"]
+
