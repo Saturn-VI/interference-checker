@@ -93,6 +93,37 @@ uv run interference-checker run config.local.yaml
 
 ---
 
+## Running as an Onshape Element Right Panel Extension
+
+Supports **any 2-DOF mechanism** (`SLIDER` + `REVOLUTE`, double arm `REVOLUTE` + `REVOLUTE`, double elevator / gantry `SLIDER` + `SLIDER`, or two independent **parallel** mechanisms on one chassis).
+
+### Local Dev Mode (uses your existing `.env` API keys)
+
+```bash
+uv run interference-checker serve --port 8000
+# Open in your browser (or pass ?url=<your-onshape-assembly-url>):
+# http://127.0.0.1:8000/panel
+```
+
+### Live Inside Onshape (OAuth2 + HTTPS Tunnel)
+
+1. Expose your local server via HTTPS (e.g. `ngrok http 8000` or Cloudflare Tunnel) or deploy to a container host.
+2. In Onshape (**My Account → Developer → Create new OAuth application**):
+   - Set **Redirect URL** to `https://<your-host>/oauth/callback`.
+   - Under **Extensions → Add Extension**:
+     - **Location:** `Element Right Panel`
+     - **Context:** `Assembly`
+     - **Action URL:** `https://<your-host>/panel?documentId={$documentId}&workspaceId={$workspaceId}&elementId={$elementId}&wvm={$workspaceOrVersion}&wvmId={$workspaceOrVersionId}&server={$server}`
+3. Set OAuth env vars in `.env`:
+   ```bash
+   ONSHAPE_OAUTH_CLIENT_ID="..."
+   ONSHAPE_OAUTH_CLIENT_SECRET="..."
+   ONSHAPE_OAUTH_REDIRECT_URI="https://<your-host>/oauth/callback"
+   ```
+4. Start the server (`uv run interference-checker serve --host 0.0.0.0 --port 8000`) and click your extension icon on the right rail of any Onshape Assembly!
+
+---
+
 ## Tips for Real CAD Assemblies
 
 - **Joint/bearing press-fits:** Pivot shafts, bearings, and fasteners often touch or slightly interfere at *all* angles. Exclude them via `collision.ignore_parts` / `collision.ignore_pairs`, or pass `--ignore-always-colliding` to automatically ignore any part pair colliding in 100% of swept poses.

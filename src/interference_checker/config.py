@@ -64,6 +64,26 @@ def radians_to_angle(value: float, unit: str) -> float:
     return float(value) / _ANGLE_TO_RADIANS[key]
 
 
+def joint_to_si(value: float, unit: str, kind: str) -> float:
+    if kind == "prismatic":
+        return length_to_meters(value, unit)
+    return angle_to_radians(value, unit)
+
+
+def si_to_joint(value: float, unit: str, kind: str) -> float:
+    if kind == "prismatic":
+        return meters_to_length(value, unit)
+    return radians_to_angle(value, unit)
+
+
+def default_unit_for_kind(kind: str, fallback: str) -> str:
+    """Return `fallback` if it matches `kind`, else `'in'` (prismatic) or `'deg'` (revolute)."""
+    low = fallback.strip().lower()
+    if kind == "prismatic":
+        return fallback if low in _LENGTH_TO_METERS else "in"
+    return fallback if low in _ANGLE_TO_RADIANS else "deg"
+
+
 @dataclass
 class UnitsConfig:
     x: str = "in"
@@ -102,7 +122,14 @@ class LocalSourceConfig:
 class KinematicsConfig:
     # In meters (world coordinates of the CAD at initial_x, initial_theta).
     # When using Onshape API with mates specified, these are auto-populated if omitted.
+    # Supports any 2-DOF mechanism: joint1 (elevator/shoulder/etc.) + joint2 (arm/elbow/stage2/etc.).
+    joint1_kind: Literal["auto", "prismatic", "revolute"] = "auto"
+    joint2_kind: Literal["auto", "prismatic", "revolute"] = "auto"
+    topology: Literal["auto", "serial", "parallel"] = "auto"
+    joint1_label: str = ""
+    joint2_label: str = ""
     elevator_axis: list[float] | None = None
+    joint1_pivot: list[float] | None = None  # Used when joint1 is revolute in local mode
     arm_pivot: list[float] | None = None
     arm_axis: list[float] | None = None
     # Reference pose of the CAD meshes in user units (units.x and units.theta).

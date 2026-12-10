@@ -14,9 +14,24 @@ import time
 import numpy as np
 import trimesh
 
-from .kinematics import ElevatorArmKinematics
+from .kinematics import ElevatorArmKinematics, TwoDofKinematics
 
 GroupName = Literal["static", "elevator", "arm"]
+_GROUP_ALIASES: dict[str, GroupName] = {
+    "static": "static",
+    "base": "static",
+    "elevator": "elevator",
+    "link1": "elevator",
+    "arm": "arm",
+    "link2": "arm",
+}
+
+
+def normalize_group_name(name: str) -> GroupName:
+    key = name.strip().lower()
+    if key not in _GROUP_ALIASES:
+        raise ValueError(f"Unknown group '{name}'. Expected static/base, elevator/link1, or arm/link2.")
+    return _GROUP_ALIASES[key]
 
 
 @dataclass
@@ -29,16 +44,20 @@ class PartMesh:
     occurrence_path: tuple[str, ...] = ()
     metadata: dict[str, str] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        self.group = normalize_group_name(self.group)
+
 
 @dataclass
 class RobotModel:
-    """Collection of meshes partitioned into static, elevator, and arm groups."""
+    """Collection of meshes partitioned into static (base), elevator (link1), and arm (link2) groups."""
 
     parts: list[PartMesh]
-    kinematics: ElevatorArmKinematics
+    kinematics: TwoDofKinematics
 
-    def group_parts(self, group: GroupName) -> list[PartMesh]:
-        return [p for p in self.parts if p.group == group]
+    def group_parts(self, group: str) -> list[PartMesh]:
+        g = normalize_group_name(group)
+        return [p for p in self.parts if p.group == g]
 
     def summary(self) -> dict[str, int]:
         counts = {"static": 0, "elevator": 0, "arm": 0}
@@ -128,6 +147,17 @@ def _fork_eval_row_worker(ix: int) -> tuple:
     return _FORK_ROW_FN(ix)
 
 
+class _BVHCollisionManager(trimesh.collision.CollisionManager):
+    """CollisionManager that always builds `fcl.BVHModel` geometries.
+
+    Works around a `python-fcl` `fcl.Convex` GJK distance bug on off-origin convex
+    meshes where `min_distance_other(A, B) != min_distance_other(B, A)`.
+    """
+
+    def _get_fcl_obj(self, mesh: trimesh.Trimesh):
+        return trimesh.collision.mesh_to_BVH(mesh)
+
+
 class CollisionEngine:
     """Fast FCL-backed 3D mesh collision & clearance engine for elevator + arm."""
 
@@ -159,7 +189,14 @@ class CollisionEngine:
             "elevator": trimesh.collision.CollisionManager(),
             "arm": trimesh.collision.CollisionManager(),
         }
-        self._single_managers: dict[str, trimesh.collision.CollisionManager] = {}
+        # Exact BVH managers for non-colliding Euclidean distance queries (avoids python-fcl's
+        # asymmetric libccd distance bug on fcl.Convex while keeping solid-containment collisions).
+        self._dist_managers: dict[GroupName, _BVHCollisionManager] = {
+            "static": _BVHCollisionManager(),
+            "elevator": _BVHCollisionManager(),
+            "arm": _BVHCollisionManager(),
+        }
+        self._single_managers: dict[str, _BVHCollisionManager] = {}
         self._part_group: dict[str, GroupName] = {}
         self._part_aabbs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._group_transforms: dict[GroupName, np.ndarray] = {
@@ -198,6 +235,7 @@ class CollisionEngine:
             )
             self._parts_by_group[part.group].append(wrapped)
             self._managers[part.group].add_object(unique_name, part.mesh)
+            self._dist_managers[part.group].add_object(unique_name, part.mesh)
             self._part_group[unique_name] = part.group
             bounds = part.mesh.bounds
             self._part_aabbs[unique_name] = (
@@ -206,7 +244,7 @@ class CollisionEngine:
             )
 
             if self.ignore_pairs or part.group == "static":
-                sm = trimesh.collision.CollisionManager()
+                sm = _BVHCollisionManager()
                 sm.add_object(unique_name, part.mesh)
                 self._single_managers[unique_name] = sm
 
@@ -267,7 +305,7 @@ class CollisionEngine:
         tf_a = self._group_transforms[group_a]
         tf_b = self._group_transforms[group_b]
         if clean_a_parts:
-            clean_a_mgr = trimesh.collision.CollisionManager()
+            clean_a_mgr = _BVHCollisionManager()
             for pa in clean_a_parts:
                 clean_a_mgr.add_object(pa.name, pa.mesh, transform=tf_a)
 
@@ -276,7 +314,7 @@ class CollisionEngine:
             allowed_b = [pb for pb in parts_b if pb.name not in bad_b]
             if not allowed_b:
                 continue
-            bm = trimesh.collision.CollisionManager()
+            bm = _BVHCollisionManager()
             for pb in allowed_b:
                 bm.add_object(pb.name, pb.mesh, transform=tf_b)
             per_a_b_mgrs.append((pa_name, bm))
@@ -288,8 +326,10 @@ class CollisionEngine:
     def _set_group_transform(self, group: GroupName, transform: np.ndarray) -> None:
         self._group_transforms[group] = transform
         mgr = self._managers[group]
+        dmgr = self._dist_managers[group]
         for part in self._parts_by_group[group]:
             mgr.set_transform(part.name, transform)
+            dmgr.set_transform(part.name, transform)
             if part.name in self._single_managers:
                 self._single_managers[part.name].set_transform(part.name, transform)
         for (ga, gb), (clean_a_mgr, per_a_b_mgrs) in self._filtered_distance_plans.items():
@@ -301,9 +341,24 @@ class CollisionEngine:
                     for name in list(bm._objs.keys()):
                         bm.set_transform(name, transform)
 
-    def _rotated_arm_aabb(self, r_arm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        pts = (self._arm_aabb_corners @ r_arm[:3, :3].T) + r_arm[:3, 3]
+    def _transformed_arm_aabb(self, mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        pts = (self._arm_aabb_corners @ mat[:3, :3].T) + mat[:3, 3]
         return pts.min(axis=0), pts.max(axis=0)
+
+    def _aabb_corners(self, b0: np.ndarray, b1: np.ndarray) -> np.ndarray:
+        return np.array(
+            [
+                [b0[0], b0[1], b0[2]],
+                [b0[0], b0[1], b1[2]],
+                [b0[0], b1[1], b0[2]],
+                [b0[0], b1[1], b1[2]],
+                [b1[0], b0[1], b0[2]],
+                [b1[0], b0[1], b1[2]],
+                [b1[0], b1[1], b0[2]],
+                [b1[0], b1[1], b1[2]],
+            ],
+            dtype=np.float64,
+        )
 
     def _check_arm_vs_static_pruned(
         self,
@@ -356,14 +411,14 @@ class CollisionEngine:
         order = cand_idx[np.argsort(aabb_dists[cand_idx])]
         best_dist = upper_bound_m
         best_pair: tuple[str, str] | None = None
-        arm_mgr = self._managers["arm"]
+        arm_dmgr = self._dist_managers["arm"]
 
         for j in order:
             if float(aabb_dists[j]) >= best_dist:
                 break
             sp = static_parts[int(j)]
             sm_s = self._single_managers[sp.name]
-            d_val, pair_names = arm_mgr.min_distance_other(sm_s, return_names=True)
+            d_val, pair_names = arm_dmgr.min_distance_other(sm_s, return_names=True)
             if self.ignore_pairs and _pair_is_ignored(
                 pair_names[0], pair_names[1], self.ignore_pairs
             ):
@@ -412,7 +467,9 @@ class CollisionEngine:
         if not compute_clearance:
             return False, None, [], None
 
-        dist, closest = mgr_a.min_distance_other(mgr_b, return_names=True)
+        dmgr_a = self._dist_managers[group_a]
+        dmgr_b = self._dist_managers[group_b]
+        dist, closest = dmgr_a.min_distance_other(dmgr_b, return_names=True)
         if not self.ignore_pairs or not _pair_is_ignored(
             closest[0], closest[1], self.ignore_pairs
         ):
@@ -424,7 +481,7 @@ class CollisionEngine:
         best_dist = float("inf")
         best_pair: tuple[str, str] | None = None
         if clean_a_mgr is not None:
-            d_clean, p_clean = clean_a_mgr.min_distance_other(mgr_b, return_names=True)
+            d_clean, p_clean = clean_a_mgr.min_distance_other(dmgr_b, return_names=True)
             if d_clean < best_dist:
                 best_dist = float(d_clean)
                 best_pair = (p_clean[0], p_clean[1])
@@ -497,73 +554,98 @@ class CollisionEngine:
         workers: int | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> SweepResult:
-        """Sweep a 2D (x, theta) grid, exploiting rigid-body translational invariance,
-        exact AABB branch-and-bound distance pruning, and multi-core row parallelism.
+        """Sweep a 2D (q1, q2) grid for any serial or parallel 2-DOF mechanism.
 
-        - `arm vs elevator` depends only on `theta` (evaluated N_theta times).
-        - `elevator vs static` depends only on `x` (evaluated N_x times).
-        - `arm vs static` depends on both `(x, theta)` (pruned & parallelized across x rows).
+        Exploits SE(3) rigid-body invariance, exact AABB branch-and-bound pruning,
+        and multi-core row parallelism:
+        - Serial (`base -> link1 -> link2`):
+          * `link2 vs link1` depends only on `q2` (N2 evaluations).
+          * `link1 vs static` depends only on `q1` (N1 evaluations).
+          * `link2 vs static` depends on `(q1, q2)` (pruned & parallelized).
+        - Parallel (`base -> link1` and `base -> link2`):
+          * `link1 vs static` depends only on `q1` (N1 evaluations).
+          * `link2 vs static` depends only on `q2` (N2 evaluations).
+          * `link2 vs link1` depends on `(q1, q2)` (parallelized across q1 rows).
         """
         t0 = time.perf_counter()
         xs = np.asarray(x_values_m, dtype=np.float64)
         thetas = np.asarray(theta_values_rad, dtype=np.float64)
         nx, nt = len(xs), len(thetas)
+        is_serial = self.kinematics.topology == "serial"
+        is_j1_prismatic = self.kinematics.joint1.kind == "prismatic"
 
-        # 1) Precompute arm vs elevator (independent of x!).
+        # 1) Precompute 1D caches
         ignored_always: list[tuple[str, str]] = []
         arm_elev_cache: list[
             tuple[bool, float | None, list[tuple[str, str]], tuple[str, str] | None]
         ] = []
-        if self.check_arm_vs_elevator:
-            identity = np.eye(4, dtype=np.float64)
-            self._set_group_transform("elevator", identity)
-            ae_counts: Counter[tuple[str, str]] = Counter()
-            for theta in thetas:
-                r_arm = self.kinematics.arm_local_rotation(float(theta))
-                self._set_group_transform("arm", r_arm)
-                res_ae = self._check_group_pair("arm", "elevator", compute_clearance)
-                arm_elev_cache.append(res_ae)
-                for p in set(res_ae[2]):
-                    ae_counts[p] += 1
+        arm_static_1d_cache: list[
+            tuple[bool, float | None, list[tuple[str, str]], tuple[str, str] | None]
+        ] = []
 
-            # If enabled, auto-ignore arm-vs-elevator joint contact pairs that collide at EVERY theta
-            # right away (avoiding a full 2D re-sweep!).
-            if ignore_always_colliding_pairs and nt > 1:
-                always_ae = sorted(p for p, c in ae_counts.items() if c == nt)
-                if always_ae:
-                    ignored_always.extend(always_ae)
-                    sub_engine = CollisionEngine(
-                        self.model,
-                        check_arm_vs_static=self.check_arm_vs_static,
-                        check_arm_vs_elevator=self.check_arm_vs_elevator,
-                        check_elevator_vs_static=self.check_elevator_vs_static,
-                        ignore_parts=self.ignore_parts,
-                        ignore_pairs=self.ignore_pairs + always_ae,
-                    )
-                    rerun = sub_engine.sweep(
-                        xs,
-                        thetas,
-                        compute_clearance=compute_clearance,
-                        clearance_margin_m=clearance_margin_m,
-                        ignore_always_colliding_pairs=True,
-                        workers=workers,
-                        progress_callback=progress_callback,
-                    )
-                    rerun.ignored_always_colliding_pairs = sorted(
-                        set(always_ae) | set(rerun.ignored_always_colliding_pairs)
-                    )
-                    rerun.elapsed_seconds = time.perf_counter() - t0
-                    return rerun
+        if is_serial:
+            # Serial: arm vs elevator depends ONLY on q2 (for both prismatic & revolute joint1!).
+            if self.check_arm_vs_elevator:
+                identity = np.eye(4, dtype=np.float64)
+                self._set_group_transform("elevator", identity)
+                ae_counts: Counter[tuple[str, str]] = Counter()
+                for theta in thetas:
+                    t2 = self.kinematics.link2_local_transform(float(theta))
+                    self._set_group_transform("arm", t2)
+                    res_ae = self._check_group_pair("arm", "elevator", compute_clearance)
+                    arm_elev_cache.append(res_ae)
+                    for p in set(res_ae[2]):
+                        ae_counts[p] += 1
+
+                if ignore_always_colliding_pairs and nt > 1:
+                    always_ae = sorted(p for p, c in ae_counts.items() if c == nt)
+                    if always_ae:
+                        ignored_always.extend(always_ae)
+                        sub_engine = CollisionEngine(
+                            self.model,
+                            check_arm_vs_static=self.check_arm_vs_static,
+                            check_arm_vs_elevator=self.check_arm_vs_elevator,
+                            check_elevator_vs_static=self.check_elevator_vs_static,
+                            ignore_parts=self.ignore_parts,
+                            ignore_pairs=self.ignore_pairs + always_ae,
+                        )
+                        rerun = sub_engine.sweep(
+                            xs,
+                            thetas,
+                            compute_clearance=compute_clearance,
+                            clearance_margin_m=clearance_margin_m,
+                            ignore_always_colliding_pairs=True,
+                            workers=workers,
+                            progress_callback=progress_callback,
+                        )
+                        rerun.ignored_always_colliding_pairs = sorted(
+                            set(always_ae) | set(rerun.ignored_always_colliding_pairs)
+                        )
+                        rerun.elapsed_seconds = time.perf_counter() - t0
+                        return rerun
+            else:
+                arm_elev_cache = [(False, None, [], None)] * nt
+            arm_static_1d_cache = [(False, None, [], None)] * nt
         else:
+            # Parallel: link2 vs static depends ONLY on q2!
             arm_elev_cache = [(False, None, [], None)] * nt
+            if self.check_arm_vs_static:
+                for theta in thetas:
+                    t2 = self.kinematics.link2_local_transform(float(theta))
+                    self._set_group_transform("arm", t2)
+                    arm_static_1d_cache.append(
+                        self._check_group_pair("arm", "static", compute_clearance)
+                    )
+            else:
+                arm_static_1d_cache = [(False, None, [], None)] * nt
 
-        # 2) Precompute elevator vs static (independent of theta!).
+        # 2) Precompute link1 (elevator) vs static (depends ONLY on q1 in both topologies!).
         elev_static_cache: list[
             tuple[bool, float | None, list[tuple[str, str]], tuple[str, str] | None]
         ] = []
         if self.check_elevator_vs_static:
             for x in xs:
-                t_elev = self.kinematics.elevator_transform(float(x))
+                t_elev = self.kinematics.link1_transform(float(x))
                 self._set_group_transform("elevator", t_elev)
                 elev_static_cache.append(
                     self._check_group_pair("elevator", "static", compute_clearance)
@@ -571,7 +653,7 @@ class CollisionEngine:
         else:
             elev_static_cache = [(False, None, [], None)] * nx
 
-        # 3) Sweep arm vs static over full (x, theta) grid and combine results.
+        # 3) Sweep the 2D coupling pair over (q1, q2) and combine results.
         collision_grid = np.zeros((nx, nt), dtype=bool)
         clearance_grid = (
             np.full((nx, nt), np.nan, dtype=np.float64) if compute_clearance else None
@@ -585,16 +667,21 @@ class CollisionEngine:
             else None
         )
 
-        # Precompute arm local rotations and rotated AABBs (at CAD elevator height).
-        arm_rotations = [self.kinematics.arm_local_rotation(float(th)) for th in thetas]
+        link2_local_tfs = [self.kinematics.link2_local_transform(float(th)) for th in thetas]
         has_arm_and_static = (
-            self.check_arm_vs_static
+            is_serial
+            and self.check_arm_vs_static
             and len(self._parts_by_group["arm"]) > 0
             and len(self._parts_by_group["static"]) > 0
         )
         arm_aabbs_0 = (
-            [self._rotated_arm_aabb(r) for r in arm_rotations]
+            [self._transformed_arm_aabb(t2) for t2 in link2_local_tfs]
             if has_arm_and_static
+            else []
+        )
+        arm_corners_0 = (
+            [self._aabb_corners(b0, b1) for b0, b1 in arm_aabbs_0]
+            if (has_arm_and_static and not is_j1_prismatic)
             else []
         )
 
@@ -606,9 +693,12 @@ class CollisionEngine:
             list[tuple[str, str] | None] | None,
         ]:
             x = float(xs[ix])
-            t_elev = self.kinematics.elevator_transform(x)
+            t_elev = self.kinematics.link1_transform(x)
             shift = t_elev[:3, 3]
             es_col, es_dist, es_pairs, es_closest = elev_static_cache[ix]
+
+            if not is_serial and self.check_arm_vs_elevator:
+                self._set_group_transform("elevator", t_elev)
 
             row_col = np.zeros(nt, dtype=bool)
             row_clr = np.full(nt, np.nan, dtype=np.float64) if compute_clearance else None
@@ -618,26 +708,42 @@ class CollisionEngine:
             )
 
             for it in range(nt):
-                ae_col, ae_dist, ae_pairs, ae_closest = arm_elev_cache[it]
-
-                if has_arm_and_static:
-                    # Upper bound from already-known non-colliding clearances (exact branch-and-bound!).
-                    ub = float("inf")
-                    if compute_clearance and not (ae_col or es_col):
-                        if ae_dist is not None and ae_dist < ub:
-                            ub = ae_dist
-                        if es_dist is not None and es_dist < ub:
-                            ub = es_dist
-                    b0, b1 = arm_aabbs_0[it]
-                    as_col, as_dist, as_pairs, as_closest = self._check_arm_vs_static_pruned(
-                        t_elev @ arm_rotations[it],
-                        b0 + shift,
-                        b1 + shift,
-                        compute_clearance=(compute_clearance and not (ae_col or es_col)),
-                        upper_bound_m=ub,
-                    )
+                if is_serial:
+                    ae_col, ae_dist, ae_pairs, ae_closest = arm_elev_cache[it]
+                    if has_arm_and_static:
+                        ub = float("inf")
+                        if compute_clearance and not (ae_col or es_col):
+                            if ae_dist is not None and ae_dist < ub:
+                                ub = ae_dist
+                            if es_dist is not None and es_dist < ub:
+                                ub = es_dist
+                        if is_j1_prismatic:
+                            b0, b1 = arm_aabbs_0[it]
+                            cur_min, cur_max = b0 + shift, b1 + shift
+                        else:
+                            cpts = (arm_corners_0[it] @ t_elev[:3, :3].T) + shift
+                            cur_min, cur_max = cpts.min(axis=0), cpts.max(axis=0)
+                        as_col, as_dist, as_pairs, as_closest = self._check_arm_vs_static_pruned(
+                            t_elev @ link2_local_tfs[it],
+                            cur_min,
+                            cur_max,
+                            compute_clearance=(compute_clearance and not (ae_col or es_col)),
+                            upper_bound_m=ub,
+                        )
+                    else:
+                        as_col, as_dist, as_pairs, as_closest = False, None, [], None
                 else:
-                    as_col, as_dist, as_pairs, as_closest = False, None, [], None
+                    # Parallel: link2 vs static is cached in 1D; link2 vs link1 is the 2D check!
+                    as_col, as_dist, as_pairs, as_closest = arm_static_1d_cache[it]
+                    if self.check_arm_vs_elevator:
+                        self._set_group_transform("arm", link2_local_tfs[it])
+                        ae_col, ae_dist, ae_pairs, ae_closest = self._check_group_pair(
+                            "arm",
+                            "elevator",
+                            compute_clearance=(compute_clearance and not (as_col or es_col)),
+                        )
+                    else:
+                        ae_col, ae_dist, ae_pairs, ae_closest = False, None, [], None
 
                 pose_pairs = list(as_pairs) + list(ae_pairs) + list(es_pairs)
                 if pose_pairs:

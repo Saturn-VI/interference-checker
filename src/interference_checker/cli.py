@@ -12,10 +12,11 @@ from .collision import CollisionEngine, RobotModel, SweepResult
 from .config import (
     AppConfig,
     UnitsConfig,
-    angle_to_radians,
+    default_unit_for_kind,
+    joint_to_si,
     length_to_meters,
     meters_to_length,
-    radians_to_angle,
+    si_to_joint,
 )
 from .demo import build_demo_robot
 from .local_loader import load_local_model
@@ -288,12 +289,18 @@ def inspect_onshape_cmd(
     click.secho("Detected Kinematics (world frame, meters):", fg="cyan", bold=True)
     if inspection.kinematics is not None:
         k = inspection.kinematics
-        click.echo(f"  elevator_axis: {np.round(k.elevator_axis, 4).tolist()}")
-        click.echo(f"  arm_pivot:     {np.round(k.arm_pivot, 4).tolist()}")
-        click.echo(f"  arm_axis:      {np.round(k.arm_axis, 4).tolist()}")
+        u1 = default_unit_for_kind(k.joint1.kind, cfg.units.x)
+        u2 = default_unit_for_kind(k.joint2.kind, cfg.units.theta)
+        click.echo(f"  topology:      {k.topology}")
         click.echo(
-            f"  initial_pose:  x={meters_to_length(k.initial_x_m, cfg.units.x):.3f} {cfg.units.x}, "
-            f"theta={radians_to_angle(k.initial_theta_rad, cfg.units.theta):.2f} {cfg.units.theta}"
+            f"  joint1 ({k.joint1.kind}): {k.joint1.name}  axis={np.round(k.joint1.axis, 4).tolist()}  "
+            f"pivot={np.round(k.joint1.pivot, 4).tolist()}  "
+            f"initial={si_to_joint(k.joint1.initial_value_si, u1, k.joint1.kind):.3f} {u1}"
+        )
+        click.echo(
+            f"  joint2 ({k.joint2.kind}): {k.joint2.name}  axis={np.round(k.joint2.axis, 4).tolist()}  "
+            f"pivot={np.round(k.joint2.pivot, 4).tolist()}  "
+            f"initial={si_to_joint(k.joint2.initial_value_si, u2, k.joint2.kind):.3f} {u2}"
         )
     else:
         click.secho("  Could not auto-detect complete kinematics.", fg="yellow")
@@ -343,14 +350,17 @@ def run_cmd(config_path: str, fast: bool, ignore_always_colliding: bool) -> None
         err=True,
     )
 
+    kin = model.kinematics
+    u1 = default_unit_for_kind(kin.joint1.kind, cfg.units.x)
+    u2 = default_unit_for_kind(kin.joint2.kind, cfg.units.theta)
     xs_m = np.linspace(
-        length_to_meters(cfg.sweep.x_min, cfg.units.x),
-        length_to_meters(cfg.sweep.x_max, cfg.units.x),
+        joint_to_si(cfg.sweep.x_min, u1, kin.joint1.kind),
+        joint_to_si(cfg.sweep.x_max, u1, kin.joint1.kind),
         cfg.sweep.x_steps,
     )
     thetas_rad = np.linspace(
-        angle_to_radians(cfg.sweep.theta_min, cfg.units.theta),
-        angle_to_radians(cfg.sweep.theta_max, cfg.units.theta),
+        joint_to_si(cfg.sweep.theta_min, u2, kin.joint2.kind),
+        joint_to_si(cfg.sweep.theta_max, u2, kin.joint2.kind),
         cfg.sweep.theta_steps,
     )
     compute_clearance = cfg.collision.compute_clearance and not fast
@@ -423,14 +433,17 @@ def preview_pose_cmd(
         ignore_pairs=ignore_pairs,
     )
 
-    x_m = length_to_meters(x_val, cfg.units.x)
-    theta_rad = angle_to_radians(theta_val, cfg.units.theta)
+    kin = model.kinematics
+    u1 = default_unit_for_kind(kin.joint1.kind, cfg.units.x)
+    u2 = default_unit_for_kind(kin.joint2.kind, cfg.units.theta)
+    x_m = joint_to_si(x_val, u1, kin.joint1.kind)
+    theta_rad = joint_to_si(theta_val, u2, kin.joint2.kind)
     res = engine.check_pose(x_m, theta_rad, compute_clearance=True)
 
     status = "COLLISION" if res.colliding else "SAFE"
     color = "red" if res.colliding else "green"
     click.secho(
-        f"Pose (x={x_val} {cfg.units.x}, theta={theta_val} {cfg.units.theta}): {status}",
+        f"Pose ({kin.joint1.name}={x_val} {u1}, {kin.joint2.name}={theta_val} {u2}): {status}",
         fg=color,
         bold=True,
     )
@@ -503,6 +516,24 @@ def demo_cmd(out_dir: str, x_steps: int, theta_steps: int, margin: float) -> Non
     click.secho("Demo outputs written:", fg="cyan", bold=True)
     for kind, p in written.items():
         click.echo(f"  {kind:4s}: {p}")
+
+
+@main.command("serve")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Bind host (use 0.0.0.0 for Docker/tunnel).")
+@click.option("--port", default=8000, show_default=True, type=int, help="Bind port.")
+@click.option("--cache-dir", default=".onshape_cache", show_default=True, help="Persistent Onshape mesh cache directory.")
+def serve_cmd(host: str, port: int, cache_dir: str) -> None:
+    """Launch the Onshape Element Right Panel extension web server."""
+    import uvicorn
+    from .server import create_app
+
+    app = create_app(cache_dir=cache_dir)
+    click.secho(
+        f"Starting Onshape Element Right Panel server at http://{host}:{port}/panel",
+        fg="cyan",
+        bold=True,
+    )
+    uvicorn.run(app, host=host, port=port)
 
 
 if __name__ == "__main__":

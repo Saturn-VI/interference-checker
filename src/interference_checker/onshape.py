@@ -20,8 +20,8 @@ import requests
 import trimesh
 
 from .collision import GroupName, PartMesh, RobotModel
-from .config import AppConfig, angle_to_radians, length_to_meters
-from .kinematics import ElevatorArmKinematics
+from .config import AppConfig, default_unit_for_kind, joint_to_si
+from .kinematics import JointKind, JointSpec, TopologyKind, TwoDofKinematics
 
 
 _ONSHAPE_URL_RE = re.compile(
@@ -76,33 +76,50 @@ class OnshapeAPIError(RuntimeError):
 
 
 class OnshapeClient:
-    """Minimal, reliable Onshape REST API v6 client with safe 307 redirect handling."""
+    """Minimal, reliable Onshape REST API v6 client supporting Basic Auth API keys or OAuth2 Bearer tokens."""
 
     def __init__(
         self,
         access_key: str | None = None,
         secret_key: str | None = None,
+        *,
+        access_token: str | None = None,
         base_url: str = "https://cad.onshape.com",
         timeout: float = 60.0,
     ) -> None:
-        _load_dotenv_if_present()
-        self.access_key = access_key or os.environ.get("ONSHAPE_ACCESS_KEY", "")
-        self.secret_key = secret_key or os.environ.get("ONSHAPE_SECRET_KEY", "")
-        if not self.access_key or not self.secret_key:
-            raise OnshapeAPIError(
-                "Onshape API credentials not found. Set ONSHAPE_ACCESS_KEY and "
-                "ONSHAPE_SECRET_KEY environment variables (or add them to a .env file)."
-            )
+        self.access_token = access_token
+        if not self.access_token:
+            _load_dotenv_if_present()
+            self.access_key = access_key or os.environ.get("ONSHAPE_ACCESS_KEY", "")
+            self.secret_key = secret_key or os.environ.get("ONSHAPE_SECRET_KEY", "")
+            if not self.access_key or not self.secret_key:
+                raise OnshapeAPIError(
+                    "Onshape API credentials not found. Set ONSHAPE_ACCESS_KEY and "
+                    "ONSHAPE_SECRET_KEY environment variables (or authenticate via OAuth2)."
+                )
+        else:
+            self.access_key = ""
+            self.secret_key = ""
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._base_host = urlparse(self.base_url).hostname or "cad.onshape.com"
         self._session = requests.Session()
-        self._session.auth = (self.access_key, self.secret_key)
+        if not self.access_token:
+            self._session.auth = (self.access_key, self.secret_key)
 
     def _is_trusted_redirect_host(self, url: str) -> bool:
         host = (urlparse(url).hostname or "").lower()
         base_host = self._base_host.lower()
         return host == base_host or host.endswith(".onshape.com")
+
+    def _auth_kwargs(self, url: str, headers: dict[str, str]) -> tuple[dict[str, str], tuple[str, str] | None]:
+        hdrs = dict(headers)
+        if self.access_token:
+            if self._is_trusted_redirect_host(url):
+                hdrs["Authorization"] = f"Bearer {self.access_token}"
+            return hdrs, None
+        auth = (self.access_key, self.secret_key) if self._is_trusted_redirect_host(url) else None
+        return hdrs, auth
 
     def _request(
         self,
@@ -110,39 +127,40 @@ class OnshapeClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        json_body: Any | None = None,
         accept: str = "application/json",
         max_retries: int = 4,
     ) -> requests.Response:
         url = path if path.startswith("http") else f"{self.base_url}{path}"
-        headers = {"Accept": accept}
+        base_headers = {"Accept": accept}
+        if json_body is not None:
+            base_headers["Content-Type"] = "application/json"
 
         for attempt in range(max_retries + 1):
+            hdrs, auth = self._auth_kwargs(url, base_headers)
             resp = requests.request(
                 method,
                 url,
                 params=params,
-                headers=headers,
-                auth=(self.access_key, self.secret_key),
+                json=json_body,
+                headers=hdrs,
+                auth=auth,
                 timeout=self.timeout,
                 allow_redirects=False,
             )
 
-            # Follow up to 5 redirects while preserving Basic Auth for Onshape hosts.
+            # Follow up to 5 redirects while preserving Auth for trusted Onshape hosts.
             redirects = 0
             while resp.status_code in (301, 302, 303, 307, 308) and "Location" in resp.headers:
                 redirects += 1
                 if redirects > 5:
                     raise OnshapeAPIError(f"Too many redirects requesting {url}")
                 target = resp.headers["Location"]
-                auth = (
-                    (self.access_key, self.secret_key)
-                    if self._is_trusted_redirect_host(target)
-                    else None
-                )
+                r_hdrs, r_auth = self._auth_kwargs(target, {"Accept": accept})
                 resp = requests.get(
                     target,
-                    headers=headers,
-                    auth=auth,
+                    headers=r_hdrs,
+                    auth=r_auth,
                     timeout=self.timeout,
                     allow_redirects=False,
                 )
@@ -195,6 +213,17 @@ class OnshapeClient:
         except OnshapeAPIError:
             # Some read-only / version contexts may not return matevalues; caller falls back to 0.
             return []
+
+    def set_mate_values(
+        self,
+        ref: OnshapeDocumentRef,
+        mate_values: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Update mate values in a live Onshape workspace (for driving the CAD viewport from the panel)."""
+        if ref.wvm != "w":
+            raise OnshapeAPIError("Can only update mate values in a workspace (w), not a version/microversion.")
+        path = f"/api/v6/assemblies/d/{ref.did}/w/{ref.wvmid}/e/{ref.eid}/matevalues"
+        return self._request("POST", path, json_body={"mateValues": mate_values}).json()
 
     def download_partstudio_tessellated_faces(
         self,
@@ -325,7 +354,8 @@ class AssemblyInspection:
     occurrences: list[LeafOccurrence]
     elevator_mate: MateInfo | None
     arm_mate: MateInfo | None
-    kinematics: ElevatorArmKinematics | None
+    kinematics: TwoDofKinematics | None
+    topology: TopologyKind = "serial"
     warnings: list[str] = field(default_factory=list)
 
 
@@ -609,7 +639,8 @@ def _assign_groups(
     static_patterns: list[str],
     elevator_patterns: list[str],
     arm_patterns: list[str],
-) -> list[str]:
+    requested_topology: str = "auto",
+) -> tuple[list[str], TopologyKind]:
     """Partition leaf parts into static / elevator / arm via kinematic graph + pattern overrides.
 
     The connectivity graph is built over ALL assembly occurrence paths (including hidden parts
@@ -741,20 +772,44 @@ def _assign_groups(
     arm_pair = _mate_comp_pair(arm_mate)
 
     fixed_comps = {comp_id[lf.path] for lf in leaves if lf.fixed and lf.path in comp_id}
+    detected_topology: TopologyKind = (
+        "parallel" if requested_topology == "parallel" else "serial"
+    )
 
     if elev_pair and arm_pair:
         e0, e1 = elev_pair
         a0, a1 = arm_pair
         shared = {e0, e1} & {a0, a1}
         if len(shared) == 1:
-            elev_comp = next(iter(shared))
-            static_comp = e1 if e0 == elev_comp else e0
-            arm_comp = a1 if a0 == elev_comp else a0
-            comp_group[static_comp] = "static"
-            comp_group[elev_comp] = "elevator"
-            comp_group[arm_comp] = "arm"
+            shared_comp = next(iter(shared))
+            other_e = e1 if e0 == shared_comp else e0
+            other_a = a1 if a0 == shared_comp else a0
+
+            # Auto-detect parallel (both joints attach directly to grounded base) vs serial
+            # (joint1 moves link1, and joint2 connects link1 -> link2).
+            is_parallel = (
+                requested_topology == "parallel"
+                or (
+                    requested_topology == "auto"
+                    and shared_comp in fixed_comps
+                    and other_e not in fixed_comps
+                    and other_a not in fixed_comps
+                )
+            )
+            if is_parallel:
+                detected_topology = "parallel"
+                comp_group[shared_comp] = "static"
+                comp_group[other_e] = "elevator"
+                comp_group[other_a] = "arm"
+            else:
+                detected_topology = "serial"
+                comp_group[other_e] = "static"
+                comp_group[shared_comp] = "elevator"
+                comp_group[other_a] = "arm"
         else:
-            # Fallback using fixed/grounded component if shared component wasn't cleanly linked.
+            # Disjoint mate pairs (e.g. separate un-bridged subassemblies on a chassis -> parallel, or fallback)
+            if requested_topology == "parallel":
+                detected_topology = "parallel"
             if e0 in fixed_comps and e1 not in fixed_comps:
                 comp_group[e0] = "static"
                 comp_group[e1] = "elevator"
@@ -765,10 +820,20 @@ def _assign_groups(
                 comp_group[e1] = "static"
                 comp_group[e0] = "elevator"
                 warnings.append(
-                    "Could not uniquely determine elevator vs static side from mates; "
+                    "Could not uniquely determine joint 1 moving vs static side from mates; "
                     "verify grouping with `inspect-onshape` or set explicit patterns."
                 )
-            if a0 not in comp_group and a1 in comp_group:
+            if a0 in fixed_comps and a1 not in fixed_comps:
+                comp_group[a0] = "static"
+                comp_group[a1] = "arm"
+                if requested_topology == "auto":
+                    detected_topology = "parallel"
+            elif a1 in fixed_comps and a0 not in fixed_comps:
+                comp_group[a1] = "static"
+                comp_group[a0] = "arm"
+                if requested_topology == "auto":
+                    detected_topology = "parallel"
+            elif a0 not in comp_group and a1 in comp_group:
                 comp_group[a0] = "arm"
             elif a1 not in comp_group and a0 in comp_group:
                 comp_group[a1] = "arm"
@@ -776,7 +841,7 @@ def _assign_groups(
                 comp_group[a0] = "arm"
     elif elev_pair or arm_pair:
         warnings.append(
-            "Only one of elevator_mate / arm_mate could be resolved in the mate graph; "
+            "Only one of joint 1 / joint 2 mates could be resolved in the mate graph; "
             "explicit static_patterns / elevator_patterns / arm_patterns are recommended."
         )
 
@@ -804,74 +869,122 @@ def _assign_groups(
                 "verify elevator_mate / arm_mate names."
             )
 
-    return warnings
+    return warnings, detected_topology
+
+
+def _infer_joint_kind(configured: str, mate: MateInfo | None, default: JointKind) -> JointKind:
+    if configured in ("prismatic", "revolute"):
+        return configured  # type: ignore[return-value]
+    if mate is not None:
+        mt = mate.mate_type.upper()
+        if mt == "SLIDER":
+            return "prismatic"
+        if mt == "REVOLUTE":
+            return "revolute"
+        if mt == "CYLINDRICAL":
+            if mate.rotation_z is not None and mate.translation_z is None:
+                return "revolute"
+            if mate.translation_z is not None and mate.rotation_z is None:
+                return "prismatic"
+    return default
 
 
 def _resolve_kinematics(
     config: AppConfig,
-    elevator_mate: MateInfo | None,
-    arm_mate: MateInfo | None,
+    joint1_mate: MateInfo | None,
+    joint2_mate: MateInfo | None,
+    topology: TopologyKind,
     warnings: list[str],
-) -> ElevatorArmKinematics | None:
-    elev_axis = (
+) -> TwoDofKinematics | None:
+    j1_kind = _infer_joint_kind(config.kinematics.joint1_kind, joint1_mate, "prismatic")
+    j2_kind = _infer_joint_kind(config.kinematics.joint2_kind, joint2_mate, "revolute")
+
+    j1_axis = (
         np.asarray(config.kinematics.elevator_axis, dtype=np.float64)
         if config.kinematics.elevator_axis is not None
-        else (elevator_mate.world_z_axis if elevator_mate is not None else None)
+        else (joint1_mate.world_z_axis if joint1_mate is not None else None)
     )
-    arm_pivot = (
+    j1_pivot = (
+        np.asarray(config.kinematics.joint1_pivot, dtype=np.float64)
+        if config.kinematics.joint1_pivot is not None
+        else (
+            joint1_mate.world_origin
+            if (joint1_mate is not None and joint1_mate.world_origin is not None)
+            else np.zeros(3, dtype=np.float64)
+        )
+    )
+    j2_pivot = (
         np.asarray(config.kinematics.arm_pivot, dtype=np.float64)
         if config.kinematics.arm_pivot is not None
-        else (arm_mate.world_origin if arm_mate is not None else None)
+        else (
+            joint2_mate.world_origin
+            if (joint2_mate is not None and joint2_mate.world_origin is not None)
+            else (np.zeros(3, dtype=np.float64) if j2_kind == "prismatic" else None)
+        )
     )
-    arm_axis = (
+    j2_axis = (
         np.asarray(config.kinematics.arm_axis, dtype=np.float64)
         if config.kinematics.arm_axis is not None
-        else (arm_mate.world_z_axis if arm_mate is not None else None)
+        else (joint2_mate.world_z_axis if joint2_mate is not None else None)
     )
 
-    if elev_axis is None or arm_pivot is None or arm_axis is None:
+    if j1_axis is None or j2_axis is None or (j2_kind == "revolute" and j2_pivot is None):
         missing = []
-        if elev_axis is None:
-            missing.append("elevator_axis / elevator_mate")
-        if arm_pivot is None:
-            missing.append("arm_pivot / arm_mate")
-        if arm_axis is None:
-            missing.append("arm_axis / arm_mate")
+        if j1_axis is None:
+            missing.append("joint1 axis / elevator_mate")
+        if j2_kind == "revolute" and j2_pivot is None:
+            missing.append("joint2 pivot / arm_mate")
+        if j2_axis is None:
+            missing.append("joint2 axis / arm_mate")
         warnings.append("Missing kinematics parameters: " + ", ".join(missing))
         return None
 
+    u1 = default_unit_for_kind(j1_kind, config.units.x)
+    u2 = default_unit_for_kind(j2_kind, config.units.theta)
+
     if config.kinematics.initial_x is not None:
-        init_x_m = length_to_meters(config.kinematics.initial_x, config.units.x)
-    elif elevator_mate is not None and elevator_mate.translation_z is not None:
-        # When invert_x flips the mate's sign convention, negate the auto-read mate value too
-        # so the CAD reference pose maps to x = -translationZ (e.g. z=-25 in along -Z -> x=+25 in along +Z).
-        init_x_m = (
-            -elevator_mate.translation_z
-            if config.kinematics.invert_x
-            else elevator_mate.translation_z
-        )
+        init_q1_si = joint_to_si(config.kinematics.initial_x, u1, j1_kind)
+    elif joint1_mate is not None:
+        raw_val = joint1_mate.translation_z if j1_kind == "prismatic" else joint1_mate.rotation_z
+        if raw_val is not None:
+            init_q1_si = -raw_val if config.kinematics.invert_x else raw_val
+        else:
+            init_q1_si = 0.0
     else:
-        init_x_m = 0.0
+        init_q1_si = 0.0
 
     if config.kinematics.initial_theta is not None:
-        init_theta_rad = angle_to_radians(config.kinematics.initial_theta, config.units.theta)
-    elif arm_mate is not None and arm_mate.rotation_z is not None:
-        init_theta_rad = (
-            -arm_mate.rotation_z
-            if config.kinematics.invert_theta
-            else arm_mate.rotation_z
-        )
+        init_q2_si = joint_to_si(config.kinematics.initial_theta, u2, j2_kind)
+    elif joint2_mate is not None:
+        raw_val = joint2_mate.translation_z if j2_kind == "prismatic" else joint2_mate.rotation_z
+        if raw_val is not None:
+            init_q2_si = -raw_val if config.kinematics.invert_theta else raw_val
+        else:
+            init_q2_si = 0.0
     else:
-        init_theta_rad = 0.0
+        init_q2_si = 0.0
 
-    return ElevatorArmKinematics(
-        elevator_axis=elev_axis,
-        arm_pivot=arm_pivot,
-        arm_axis=arm_axis,
-        initial_x_m=init_x_m,
-        initial_theta_rad=init_theta_rad,
-        invert_x=config.kinematics.invert_x,
-        invert_theta=config.kinematics.invert_theta,
+    label1 = config.kinematics.joint1_label or (joint1_mate.name if joint1_mate else "Joint 1")
+    label2 = config.kinematics.joint2_label or (joint2_mate.name if joint2_mate else "Joint 2")
+
+    return TwoDofKinematics(
+        joint1=JointSpec(
+            name=label1,
+            kind=j1_kind,
+            axis=j1_axis,
+            pivot=j1_pivot,
+            initial_value_si=init_q1_si,
+            invert=config.kinematics.invert_x,
+        ),
+        joint2=JointSpec(
+            name=label2,
+            kind=j2_kind,
+            axis=j2_axis,
+            pivot=j2_pivot if j2_pivot is not None else np.zeros(3, dtype=np.float64),
+            initial_value_si=init_q2_si,
+            invert=config.kinematics.invert_theta,
+        ),
+        topology=topology,
     )
 
 
@@ -901,14 +1014,30 @@ def inspect_onshape_assembly(
         include_standard_content=config.onshape.include_standard_content,
     )
 
-    elevator_mate = _find_mate_by_name(
-        mates, config.onshape.elevator_mate, {"SLIDER", "CYLINDRICAL"}
+    j1_pref = (
+        {"REVOLUTE", "CYLINDRICAL"}
+        if config.kinematics.joint1_kind == "revolute"
+        else {"SLIDER", "CYLINDRICAL"}
+        if config.kinematics.joint1_kind == "prismatic"
+        else {"SLIDER", "REVOLUTE", "CYLINDRICAL"}
     )
-    arm_mate = _find_mate_by_name(
-        mates, config.onshape.arm_mate, {"REVOLUTE", "CYLINDRICAL"}
+    j2_pref = (
+        {"SLIDER", "CYLINDRICAL"}
+        if config.kinematics.joint2_kind == "prismatic"
+        else {"REVOLUTE", "CYLINDRICAL"}
+        if config.kinematics.joint2_kind == "revolute"
+        else {"REVOLUTE", "SLIDER", "CYLINDRICAL"}
     )
+    # Preserve single-slider / single-revolute auto-detection when no mate names are specified.
+    if not config.onshape.elevator_mate and config.kinematics.joint1_kind == "auto":
+        j1_pref = {"SLIDER", "CYLINDRICAL"}
+    if not config.onshape.arm_mate and config.kinematics.joint2_kind == "auto":
+        j2_pref = {"REVOLUTE", "CYLINDRICAL"}
 
-    warnings = _assign_groups(
+    elevator_mate = _find_mate_by_name(mates, config.onshape.elevator_mate, j1_pref)
+    arm_mate = _find_mate_by_name(mates, config.onshape.arm_mate, j2_pref)
+
+    warnings, detected_topology = _assign_groups(
         leaves,
         set(occ_transforms.keys()),
         mates,
@@ -918,8 +1047,9 @@ def inspect_onshape_assembly(
         static_patterns=config.onshape.static_patterns,
         elevator_patterns=config.onshape.elevator_patterns,
         arm_patterns=config.onshape.arm_patterns,
+        requested_topology=config.kinematics.topology,
     )
-    kin = _resolve_kinematics(config, elevator_mate, arm_mate, warnings)
+    kin = _resolve_kinematics(config, elevator_mate, arm_mate, detected_topology, warnings)
 
     return AssemblyInspection(
         mates=mates,
@@ -927,6 +1057,7 @@ def inspect_onshape_assembly(
         elevator_mate=elevator_mate,
         arm_mate=arm_mate,
         kinematics=kin,
+        topology=detected_topology,
         warnings=warnings,
     )
 

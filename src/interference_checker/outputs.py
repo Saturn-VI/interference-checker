@@ -19,7 +19,14 @@ from matplotlib.patches import Patch
 import numpy as np
 
 from .collision import GroupName, RobotModel, SweepResult
-from .config import UnitsConfig, angle_to_radians, length_to_meters, meters_to_length, radians_to_angle
+from .config import (
+    UnitsConfig,
+    default_unit_for_kind,
+    joint_to_si,
+    meters_to_length,
+    si_to_joint,
+)
+from .kinematics import TwoDofKinematics
 
 
 def _compute_safe_theta_intervals(
@@ -45,12 +52,47 @@ def _compute_safe_theta_intervals(
     return rows
 
 
+def _resolve_axis_meta(
+    units: UnitsConfig, kinematics: TwoDofKinematics | None
+) -> dict[str, str]:
+    j1_kind = kinematics.joint1.kind if kinematics is not None else "prismatic"
+    j2_kind = kinematics.joint2.kind if kinematics is not None else "revolute"
+    u1 = default_unit_for_kind(j1_kind, units.x)
+    u2 = default_unit_for_kind(j2_kind, units.theta)
+    l1 = (
+        kinematics.joint1.name
+        if (kinematics is not None and kinematics.joint1.name)
+        else ("Elevator Height x" if j1_kind == "prismatic" else "Joint 1 Angle")
+    )
+    l2 = (
+        kinematics.joint2.name
+        if (kinematics is not None and kinematics.joint2.name)
+        else ("Arm Angle θ" if j2_kind == "revolute" else "Joint 2 Position")
+    )
+    topo = kinematics.topology if kinematics is not None else "serial"
+    return {
+        "q1_label": l1,
+        "q2_label": l2,
+        "q1_unit": u1,
+        "q2_unit": u2,
+        "q1_kind": j1_kind,
+        "q2_kind": j2_kind,
+        "topology": topo,
+    }
+
+
 def _convert_result_to_user_units(
-    result: SweepResult, units: UnitsConfig
+    result: SweepResult,
+    units: UnitsConfig,
+    kinematics: TwoDofKinematics | None = None,
 ) -> dict[str, Any]:
-    xs = np.array([meters_to_length(v, units.x) for v in result.x_values_m], dtype=np.float64)
+    meta = _resolve_axis_meta(units, kinematics)
+    xs = np.array(
+        [si_to_joint(v, meta["q1_unit"], meta["q1_kind"]) for v in result.x_values_m],
+        dtype=np.float64,
+    )
     thetas = np.array(
-        [radians_to_angle(v, units.theta) for v in result.theta_values_rad],
+        [si_to_joint(v, meta["q2_unit"], meta["q2_kind"]) for v in result.theta_values_rad],
         dtype=np.float64,
     )
     clearance = (
@@ -68,6 +110,7 @@ def _convert_result_to_user_units(
         "thetas": thetas,
         "clearance": clearance,
         "margin": margin,
+        "meta": meta,
     }
 
 
@@ -211,36 +254,53 @@ def build_visualizer_payload(
         scene_max = np.array([0.5, 0.5, 1.0])
 
     kin = model.kinematics
+    meta = _resolve_axis_meta(units, kin)
     return {
         "scene_min": [round(float(c), 5) for c in scene_min],
         "scene_max": [round(float(c), 5) for c in scene_max],
         "kinematics": {
-            "elevator_axis": [round(float(c), 6) for c in kin.elevator_axis],
-            "arm_pivot": [round(float(c), 6) for c in kin.arm_pivot],
-            "arm_axis": [round(float(c), 6) for c in kin.arm_axis],
-            "initial_x_m": round(float(kin.initial_x_m), 6),
-            "initial_theta_rad": round(float(kin.initial_theta_rad), 6),
-            "invert_x": bool(kin.invert_x),
-            "invert_theta": bool(kin.invert_theta),
-            "x_to_m": length_to_meters(1.0, units.x),
-            "theta_to_rad": angle_to_radians(1.0, units.theta),
+            "topology": kin.topology,
+            "joint1": {
+                "name": meta["q1_label"],
+                "kind": kin.joint1.kind,
+                "axis": [round(float(c), 6) for c in kin.joint1.axis],
+                "pivot": [round(float(c), 6) for c in kin.joint1.pivot],
+                "initial_si": round(float(kin.joint1.initial_value_si), 6),
+                "invert": bool(kin.joint1.invert),
+                "to_si": joint_to_si(1.0, meta["q1_unit"], kin.joint1.kind),
+            },
+            "joint2": {
+                "name": meta["q2_label"],
+                "kind": kin.joint2.kind,
+                "axis": [round(float(c), 6) for c in kin.joint2.axis],
+                "pivot": [round(float(c), 6) for c in kin.joint2.pivot],
+                "initial_si": round(float(kin.joint2.initial_value_si), 6),
+                "invert": bool(kin.joint2.invert),
+                "to_si": joint_to_si(1.0, meta["q2_unit"], kin.joint2.kind),
+            },
         },
         "groups": groups_out,
     }
 
 
-def write_csv(result: SweepResult, units: UnitsConfig, path: str | Path) -> Path:
+def write_csv(
+    result: SweepResult,
+    units: UnitsConfig,
+    path: str | Path,
+    *,
+    kinematics: TwoDofKinematics | None = None,
+) -> Path:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    conv = _convert_result_to_user_units(result, units)
-    xs, thetas, clearance = conv["xs"], conv["thetas"], conv["clearance"]
+    conv = _convert_result_to_user_units(result, units, kinematics)
+    xs, thetas, clearance, meta = conv["xs"], conv["thetas"], conv["clearance"], conv["meta"]
 
     with out.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(
             [
-                f"x ({units.x})",
-                f"theta ({units.theta})",
+                f"{meta['q1_label']} ({meta['q1_unit']})",
+                f"{meta['q2_label']} ({meta['q2_unit']})",
                 "colliding",
                 "margin_violation",
                 f"clearance ({units.clearance})",
@@ -279,13 +339,19 @@ def write_csv(result: SweepResult, units: UnitsConfig, path: str | Path) -> Path
     return out
 
 
-def build_json_payload(result: SweepResult, units: UnitsConfig) -> dict[str, Any]:
-    conv = _convert_result_to_user_units(result, units)
-    xs, thetas, clearance, margin = (
+def build_json_payload(
+    result: SweepResult,
+    units: UnitsConfig,
+    *,
+    kinematics: TwoDofKinematics | None = None,
+) -> dict[str, Any]:
+    conv = _convert_result_to_user_units(result, units, kinematics)
+    xs, thetas, clearance, margin, meta = (
         conv["xs"],
         conv["thetas"],
         conv["clearance"],
         conv["margin"],
+        conv["meta"],
     )
 
     unsafe = result.collision_grid | result.margin_violation_grid
@@ -340,10 +406,11 @@ def build_json_payload(result: SweepResult, units: UnitsConfig) -> dict[str, Any
 
     return {
         "units": {
-            "x": units.x,
-            "theta": units.theta,
+            "x": meta["q1_unit"],
+            "theta": meta["q2_unit"],
             "clearance": units.clearance,
         },
+        "axes": meta,
         "summary": {
             "total_poses": result.total_poses,
             "colliding_poses": result.colliding_poses,
@@ -368,23 +435,36 @@ def build_json_payload(result: SweepResult, units: UnitsConfig) -> dict[str, Any
     }
 
 
-def write_json(result: SweepResult, units: UnitsConfig, path: str | Path) -> Path:
+def write_json(
+    result: SweepResult,
+    units: UnitsConfig,
+    path: str | Path,
+    *,
+    kinematics: TwoDofKinematics | None = None,
+) -> Path:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    payload = build_json_payload(result, units)
+    payload = build_json_payload(result, units, kinematics=kinematics)
     out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return out
 
 
-def write_png(result: SweepResult, units: UnitsConfig, path: str | Path) -> Path:
+def write_png(
+    result: SweepResult,
+    units: UnitsConfig,
+    path: str | Path,
+    *,
+    kinematics: TwoDofKinematics | None = None,
+) -> Path:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    conv = _convert_result_to_user_units(result, units)
-    xs, thetas, clearance, margin = (
+    conv = _convert_result_to_user_units(result, units, kinematics)
+    xs, thetas, clearance, margin, meta = (
         conv["xs"],
         conv["thetas"],
         conv["clearance"],
         conv["margin"],
+        conv["meta"],
     )
 
     fig, ax = plt.subplots(figsize=(10.5, 6.5), dpi=160)
@@ -490,12 +570,12 @@ def write_png(result: SweepResult, units: UnitsConfig, path: str | Path) -> Path
             linewidths=1.2,
         )
 
-    ax.set_xlabel(f"Arm Angle θ ({units.theta})", fontsize=11, fontweight="bold")
-    ax.set_ylabel(f"Elevator Height x ({units.x})", fontsize=11, fontweight="bold")
+    ax.set_xlabel(f"{meta['q2_label']} ({meta['q2_unit']})", fontsize=11, fontweight="bold")
+    ax.set_ylabel(f"{meta['q1_label']} ({meta['q1_unit']})", fontsize=11, fontweight="bold")
     pct_safe = 100.0 * result.safe_poses / max(1, result.total_poses)
     pct_col = 100.0 * result.colliding_poses / max(1, result.total_poses)
     ax.set_title(
-        f"Elevator–Arm Collision Map  |  Safe: {pct_safe:.1f}%  •  Colliding: {pct_col:.1f}%  ({len(xs)}×{len(thetas)} grid)",
+        f"2-DOF Collision Map ({meta['topology']})  |  Safe: {pct_safe:.1f}%  •  Colliding: {pct_col:.1f}%  ({len(xs)}×{len(thetas)} grid)",
         fontsize=12,
         fontweight="bold",
         pad=12,
@@ -730,18 +810,18 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     <canvas id="glCanvas"></canvas>
     <div class="sliders">
       <div class="slider-box">
-        <div class="slider-hdr"><span>Elevator x</span><strong id="xSliderVal">—</strong></div>
+        <div class="slider-hdr"><span id="q1SliderLabel">Joint 1</span><strong id="xSliderVal">—</strong></div>
         <input type="range" id="xSlider" min="0" max="1" step="1" value="0" />
       </div>
       <div class="slider-box">
-        <div class="slider-hdr"><span>Arm θ</span><strong id="thSliderVal">—</strong></div>
+        <div class="slider-hdr"><span id="q2SliderLabel">Joint 2</span><strong id="thSliderVal">—</strong></div>
         <input type="range" id="thSlider" min="0" max="1" step="1" value="0" />
       </div>
     </div>
     <div class="legend" style="margin-top:8px;">
-      <span><i class="swatch" style="background:#94a3b8"></i>Static</span>
-      <span><i class="swatch" style="background:#3b82f6"></i>Elevator</span>
-      <span><i class="swatch" style="background:#10b981"></i>Arm</span>
+      <span><i class="swatch" style="background:#94a3b8"></i>Base / Static</span>
+      <span><i class="swatch" style="background:#3b82f6"></i>Link 1</span>
+      <span><i class="swatch" style="background:#10b981"></i>Link 2</span>
       <span><i class="swatch" style="background:#ef4444"></i>Colliding Part</span>
     </div>
   </div>
@@ -778,6 +858,15 @@ const thetas = DATA.theta_values;
 const nx = xs.length;
 const nt = thetas.length;
 const hasClearance = DATA.clearance_grid !== null;
+const AX = DATA.axes || {
+  q1_label: "Elevator Height x",
+  q2_label: "Arm Angle θ",
+  q1_unit: DATA.units.x,
+  q2_unit: DATA.units.theta,
+  topology: "serial",
+};
+document.getElementById("q1SliderLabel").textContent = AX.q1_label;
+document.getElementById("q2SliderLabel").textContent = AX.q2_label;
 
 const canvas = document.getElementById("mapCanvas");
 const ctx = canvas.getContext("2d");
@@ -1241,7 +1330,7 @@ function render2D() {
     ctx.stroke();
     ctx.fillText(thetas[it].toFixed(0), px, PAD.top + plotH + 19);
   }
-  ctx.fillText(`Arm Angle θ (${DATA.units.theta})`, PAD.left + plotW / 2, canvas.height - 9);
+  ctx.fillText(`${AX.q2_label} (${AX.q2_unit})`, PAD.left + plotW / 2, canvas.height - 9);
 
   ctx.textAlign = "right";
   const yTickCount = Math.min(7, nx);
@@ -1259,7 +1348,7 @@ function render2D() {
   ctx.translate(16, PAD.top + plotH / 2);
   ctx.rotate(-Math.PI / 2);
   ctx.textAlign = "center";
-  ctx.fillText(`Elevator Height x (${DATA.units.x})`, 0, 0);
+  ctx.fillText(`${AX.q1_label} (${AX.q1_unit})`, 0, 0);
   ctx.restore();
 
   // Direct dashed reference line when path has >1 segment
@@ -1408,8 +1497,8 @@ function showPose(cell, continuousPose = null) {
   document.getElementById("poseInfo").innerHTML =
     `<div style="margin-bottom:6px;">${badge}</div>` +
     `<div class="kv">` +
-    `<div class="k">Elevator x</div><div><strong>${xVal.toFixed(3)} ${DATA.units.x}</strong></div>` +
-    `<div class="k">Arm θ</div><div><strong>${thVal.toFixed(2)} ${DATA.units.theta}</strong></div>` +
+    `<div class="k">${AX.q1_label}</div><div><strong>${xVal.toFixed(3)} ${AX.q1_unit}</strong></div>` +
+    `<div class="k">${AX.q2_label}</div><div><strong>${thVal.toFixed(2)} ${AX.q2_unit}</strong></div>` +
     `<div class="k">Clearance</div><div><strong>${clr === null ? "—" : clr.toFixed(4) + " " + DATA.units.clearance}</strong></div>` +
     `</div>${pairHtml}`;
 
@@ -1842,15 +1931,19 @@ function createWebGLVisualizer(glCanvas, vizData) {
   }
 
   const kin = vizData.kinematics;
-  function setPose(xUser, thUser, collidingNames) {
-    const xM = xUser * kin.x_to_m;
-    const thRad = thUser * kin.theta_to_rad;
-    const dx = (kin.invert_x ? -1 : 1) * (xM - kin.initial_x_m);
-    const dth = (kin.invert_theta ? -1 : 1) * (thRad - kin.initial_theta_rad);
-
-    curElevMat = mat4Translate(dx * kin.elevator_axis[0], dx * kin.elevator_axis[1], dx * kin.elevator_axis[2]);
-    const rArm = mat4RotateAxisPoint(kin.arm_axis, dth, kin.arm_pivot);
-    curArmMat = mat4Mul(curElevMat, rArm);
+  function jointMatrix(jSpec, qUser) {
+    const qSi = qUser * jSpec.to_si;
+    const dq = (jSpec.invert ? -1 : 1) * (qSi - jSpec.initial_si);
+    if (jSpec.kind === "prismatic") {
+      return mat4Translate(dq * jSpec.axis[0], dq * jSpec.axis[1], dq * jSpec.axis[2]);
+    }
+    return mat4RotateAxisPoint(jSpec.axis, dq, jSpec.pivot);
+  }
+  function setPose(q1User, q2User, collidingNames) {
+    const t1 = jointMatrix(kin.joint1, q1User);
+    const t2 = jointMatrix(kin.joint2, q2User);
+    curElevMat = t1;
+    curArmMat = (kin.topology === "parallel") ? t2 : mat4Mul(t1, t2);
     curCollidingNames = collidingNames || new Set();
     draw();
   }
@@ -2080,7 +2173,8 @@ def write_html(
 ) -> Path:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    payload = build_json_payload(result, units)
+    kin = model.kinematics if model is not None else None
+    payload = build_json_payload(result, units, kinematics=kin)
     viz_payload = (
         build_visualizer_payload(model, units, ignore_parts=ignore_parts)
         if model is not None
@@ -2110,9 +2204,10 @@ def export_all_outputs(
 ) -> dict[str, Path]:
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    kin = model.kinematics if model is not None else None
     written: dict[str, Path] = {}
     if do_png:
-        written["png"] = write_png(result, units, out_dir / f"{prefix}.png")
+        written["png"] = write_png(result, units, out_dir / f"{prefix}.png", kinematics=kin)
     if do_html:
         written["html"] = write_html(
             result,
@@ -2122,7 +2217,7 @@ def export_all_outputs(
             ignore_parts=ignore_parts,
         )
     if do_csv:
-        written["csv"] = write_csv(result, units, out_dir / f"{prefix}.csv")
+        written["csv"] = write_csv(result, units, out_dir / f"{prefix}.csv", kinematics=kin)
     if do_json:
-        written["json"] = write_json(result, units, out_dir / f"{prefix}.json")
+        written["json"] = write_json(result, units, out_dir / f"{prefix}.json", kinematics=kin)
     return written

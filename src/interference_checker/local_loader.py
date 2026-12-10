@@ -10,10 +10,11 @@ import trimesh
 from .collision import GroupName, PartMesh, RobotModel
 from .config import (
     AppConfig,
-    angle_to_radians,
+    default_unit_for_kind,
+    joint_to_si,
     length_to_meters,
 )
-from .kinematics import ElevatorArmKinematics
+from .kinematics import JointSpec, TwoDofKinematics
 
 _MESH_EXTENSIONS = {".stl", ".obj", ".glb", ".gltf", ".ply", ".3mf", ".off"}
 
@@ -109,32 +110,50 @@ def load_local_model(config: AppConfig, base_dir: str | Path = ".") -> RobotMode
     base = Path(base_dir).resolve()
     scale = length_to_meters(1.0, config.units.mesh)
 
+    j1_kind = "prismatic" if config.kinematics.joint1_kind == "auto" else config.kinematics.joint1_kind
+    j2_kind = "revolute" if config.kinematics.joint2_kind == "auto" else config.kinematics.joint2_kind
+    topology = "serial" if config.kinematics.topology == "auto" else config.kinematics.topology
+
     if config.kinematics.elevator_axis is None:
-        raise ValueError("kinematics.elevator_axis is required for local mesh mode")
-    if config.kinematics.arm_pivot is None:
-        raise ValueError("kinematics.arm_pivot is required for local mesh mode")
+        raise ValueError("kinematics.elevator_axis (joint 1 axis) is required for local mesh mode")
     if config.kinematics.arm_axis is None:
-        raise ValueError("kinematics.arm_axis is required for local mesh mode")
+        raise ValueError("kinematics.arm_axis (joint 2 axis) is required for local mesh mode")
+    if j1_kind == "revolute" and config.kinematics.joint1_pivot is None:
+        raise ValueError("kinematics.joint1_pivot is required when joint1_kind='revolute'")
+    if j2_kind == "revolute" and config.kinematics.arm_pivot is None:
+        raise ValueError("kinematics.arm_pivot (joint 2 pivot) is required when joint2_kind='revolute'")
 
-    initial_x_m = length_to_meters(
+    u1 = default_unit_for_kind(j1_kind, config.units.x)
+    u2 = default_unit_for_kind(j2_kind, config.units.theta)
+    initial_q1_si = joint_to_si(
         0.0 if config.kinematics.initial_x is None else config.kinematics.initial_x,
-        config.units.x,
+        u1,
+        j1_kind,
     )
-    initial_theta_rad = angle_to_radians(
+    initial_q2_si = joint_to_si(
         0.0 if config.kinematics.initial_theta is None else config.kinematics.initial_theta,
-        config.units.theta,
+        u2,
+        j2_kind,
     )
 
-    # Convert arm_pivot from mesh units? Kinematics coordinates are documented in meters;
-    # keep kinematics vectors in meters so Onshape and local modes are consistent.
-    kin = ElevatorArmKinematics(
-        elevator_axis=config.kinematics.elevator_axis,
-        arm_pivot=config.kinematics.arm_pivot,
-        arm_axis=config.kinematics.arm_axis,
-        initial_x_m=initial_x_m,
-        initial_theta_rad=initial_theta_rad,
-        invert_x=config.kinematics.invert_x,
-        invert_theta=config.kinematics.invert_theta,
+    kin = TwoDofKinematics(
+        joint1=JointSpec(
+            name=config.kinematics.joint1_label or ("Elevator" if j1_kind == "prismatic" else "Joint 1"),
+            kind=j1_kind,
+            axis=config.kinematics.elevator_axis,
+            pivot=config.kinematics.joint1_pivot or [0.0, 0.0, 0.0],
+            initial_value_si=initial_q1_si,
+            invert=config.kinematics.invert_x,
+        ),
+        joint2=JointSpec(
+            name=config.kinematics.joint2_label or ("Arm" if j2_kind == "revolute" else "Joint 2"),
+            kind=j2_kind,
+            axis=config.kinematics.arm_axis,
+            pivot=config.kinematics.arm_pivot or [0.0, 0.0, 0.0],
+            initial_value_si=initial_q2_si,
+            invert=config.kinematics.invert_theta,
+        ),
+        topology=topology,
     )
 
     parts: list[PartMesh] = []
