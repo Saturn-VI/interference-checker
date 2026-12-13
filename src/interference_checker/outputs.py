@@ -1687,10 +1687,8 @@ function showPose(cell, continuousPose = null) {
   document.getElementById("vizPoseBadge").innerHTML = badge;
   document.getElementById("xSliderVal").textContent = `${xVal.toFixed(2)} ${DATA.units.x}`;
   document.getElementById("thSliderVal").textContent = `${thVal.toFixed(1)} ${DATA.units.theta}`;
-  if (!continuousPose) {
-    xSlider.value = String(ix);
-    thSlider.value = String(it);
-  }
+  xSlider.value = String(ix);
+  thSlider.value = String(it);
 
   const clr = hasClearance ? DATA.clearance_grid[ix][it] : null;
   const colPairs = DATA.colliding_pair_ids[ix][it].map(id => DATA.pair_labels[id]);
