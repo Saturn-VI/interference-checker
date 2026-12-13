@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
+import gc
 import json
 import os
 import secrets
@@ -79,6 +81,72 @@ _SESSIONS: dict[str, OAuthSession] = {}
 _OAUTH_STATES: dict[str, float] = {}
 _JOBS: dict[str, SweepJob] = {}
 _JOBS_LOCK = threading.Lock()
+_SESSION_LOCK = threading.Lock()
+_SESSION_STORE_PATH: Path | None = None
+_MAX_JOBS = 4
+
+
+def _load_persisted_sessions(store_path: Path) -> None:
+    if not store_path.is_file():
+        return
+    try:
+        raw = json.loads(store_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        now = time.time()
+        with _SESSION_LOCK:
+            for sid, item in raw.items():
+                if not isinstance(sid, str) or not isinstance(item, dict):
+                    continue
+                tok = item.get("access_token")
+                if not isinstance(tok, str) or not tok:
+                    continue
+                exp = float(item.get("expires_at", 0.0))
+                rtok = item.get("refresh_token")
+                # Keep if still valid or refreshable
+                if exp > now or (isinstance(rtok, str) and rtok):
+                    _SESSIONS[sid] = OAuthSession(
+                        access_token=tok,
+                        refresh_token=rtok if isinstance(rtok, str) else None,
+                        expires_at=exp,
+                        base_url=str(item.get("base_url") or "https://cad.onshape.com"),
+                    )
+    except Exception:
+        pass
+
+
+def _save_persisted_sessions() -> None:
+    store_path = _SESSION_STORE_PATH
+    if store_path is None:
+        return
+    try:
+        store_path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        with _SESSION_LOCK:
+            data = {
+                sid: {
+                    "access_token": s.access_token,
+                    "refresh_token": s.refresh_token,
+                    "expires_at": s.expires_at,
+                    "base_url": s.base_url,
+                }
+                for sid, s in _SESSIONS.items()
+                if s.expires_at > now or s.refresh_token
+            }
+        tmp = store_path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, store_path)
+    except Exception:
+        pass
 
 
 def _oauth_config() -> dict[str, str]:
@@ -123,14 +191,18 @@ def _refresh_if_needed(sess: OAuthSession) -> None:
         if tok.get("refresh_token"):
             sess.refresh_token = tok["refresh_token"]
         sess.expires_at = time.time() + float(tok.get("expires_in", 3600))
+        _save_persisted_sessions()
 
 
 def _make_onshape_client(base_url: str) -> OnshapeClient:
     token_id = _resolve_session_token()
-    if token_id and token_id in _SESSIONS:
-        sess = _SESSIONS[token_id]
-        _refresh_if_needed(sess)
-        return OnshapeClient(access_token=sess.access_token, base_url=base_url)
+    if token_id:
+        if token_id not in _SESSIONS and _SESSION_STORE_PATH is not None:
+            _load_persisted_sessions(_SESSION_STORE_PATH)
+        if token_id in _SESSIONS:
+            sess = _SESSIONS[token_id]
+            _refresh_if_needed(sess)
+            return OnshapeClient(access_token=sess.access_token, base_url=base_url)
     if _has_api_keys():
         return OnshapeClient(base_url=base_url)
     raise _APIError(
@@ -336,7 +408,10 @@ def _parse_set_pose_request(data: dict[str, Any]) -> SetPoseRequest:
 
 
 def create_app(*, cache_dir: str | None = None) -> Flask:
+    global _SESSION_STORE_PATH
     resolved_cache_dir = cache_dir or os.environ.get("INTERFERENCE_CHECKER_CACHE_DIR", ".onshape_cache")
+    _SESSION_STORE_PATH = Path(resolved_cache_dir) / "_sessions.json"
+    _load_persisted_sessions(_SESSION_STORE_PATH)
     app = Flask(__name__)
     # Respect X-Forwarded-For, X-Forwarded-Proto, X-Forwarded-Host from Nginx / Cloudflare.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # type: ignore[method-assign]
@@ -367,6 +442,8 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
         oc = _oauth_config()
         oauth_enabled = bool(oc["client_id"] and oc["client_secret"] and oc["redirect_uri"])
         tok = _resolve_session_token()
+        if tok and tok not in _SESSIONS and _SESSION_STORE_PATH is not None:
+            _load_persisted_sessions(_SESSION_STORE_PATH)
         if tok and tok in _SESSIONS:
             return jsonify({"authenticated": True, "mode": "oauth", "oauth_enabled": oauth_enabled})
         if _has_api_keys():
@@ -444,15 +521,17 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
             )
         tok = resp.json()
         sid = secrets.token_urlsafe(32)
-        _SESSIONS[sid] = OAuthSession(
-            access_token=tok["access_token"],
-            refresh_token=tok.get("refresh_token"),
-            expires_at=time.time() + float(tok.get("expires_in", 3600)),
-            base_url=oc["base_url"],
-        )
+        with _SESSION_LOCK:
+            _SESSIONS[sid] = OAuthSession(
+                access_token=tok["access_token"],
+                refresh_token=tok.get("refresh_token"),
+                expires_at=time.time() + float(tok.get("expires_in", 3600)),
+                base_url=oc["base_url"],
+            )
+        _save_persisted_sessions()
         # Deliver session token back to iframe opener (works even when 3rd-party cookies are blocked!)
-        html = f"""<!DOCTYPE html><html><body style="font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:24px;">
-        <p>Signed in to Onshape! Returning to panel…</p>
+        html = f"""<!DOCTYPE html><html><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#ffffff;color:#1f2328;padding:24px;font-size:13px;">
+        <p style="margin:0;">Signed in to Onshape. Returning to panel…</p>
         <script>
           const sid = {json.dumps(sid)};
           if (window.opener) {{
@@ -590,9 +669,9 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
         job = SweepJob(job_id=job_id, status="loading", stage="Inspecting assembly & fetching meshes...")
         with _JOBS_LOCK:
             _JOBS[job_id] = job
-            # Keep memory bounded (last 12 jobs)
-            if len(_JOBS) > 12:
-                oldest = sorted(_JOBS.values(), key=lambda j: j.created_at)[:-12]
+            # Keep memory bounded (last _MAX_JOBS jobs)
+            if len(_JOBS) > _MAX_JOBS:
+                oldest = sorted(_JOBS.values(), key=lambda j: j.created_at)[:-_MAX_JOBS]
                 for oj in oldest:
                     _JOBS.pop(oj.job_id, None)
 
@@ -721,7 +800,8 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                     },
                     separators=(",", ":"),
                 )
-                job.payload = payload
+                # Drop Python dict payload once pre-serialized JSON bytes are stored to save RAM.
+                job.payload = None
                 job.viewer_html = viewer_html
                 job.mate_meta = mate_meta
                 job.done_response_bytes = (
@@ -734,6 +814,8 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                 job.status = "error"
                 job.error = str(exc)
                 job.stage = "Failed"
+            finally:
+                gc.collect()
 
         threading.Thread(target=_worker, daemon=True).start()
         return jsonify({"job_id": job_id, "status": job.status})
@@ -841,276 +923,589 @@ _PANEL_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>2-DOF Interference Checker — Onshape Panel</title>
+<title>2-DOF Interference Checker — Onshape</title>
 <style>
   :root {
-    --bg: #0f172a;
-    --panel: #1e293b;
-    --border: #334155;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --accent: #38bdf8;
-    --ok: #10b981;
-    --warn: #f59e0b;
-    --danger: #ef4444;
+    --os-bg: #ffffff;
+    --os-surface: #f7f8fa;
+    --os-hover: #f0f2f5;
+    --os-border: #d9dee3;
+    --os-border-strong: #c4cbd2;
+    --os-divider: #e6e9ed;
+    --os-text: #1f2328;
+    --os-text-secondary: #57606a;
+    --os-text-muted: #6e7781;
+    --os-blue: #1659b5;
+    --os-blue-hover: #114894;
+    --os-blue-tint: #ebf3fc;
+    --os-blue-border: #99bde8;
+    --os-ok: #1a7f37;
+    --os-ok-bg: #edf7f0;
+    --os-warn: #9a6700;
+    --os-warn-bg: #fdf6e3;
+    --os-danger: #c62828;
+    --os-danger-bg: #fdf2f2;
+    --os-danger-border: #f1c4c4;
+    --radius: 3px;
   }
   * { box-sizing: border-box; }
-  body {
-    margin: 0 auto;
-    max-width: 440px;
-    padding: 10px 12px 18px;
-    background: var(--bg);
-    color: var(--text);
-    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--os-bg);
+    color: var(--os-text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     font-size: 12px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
   }
-  .hdr {
+  .shell {
+    max-width: 460px;
+    margin: 0 auto;
+    min-height: 100vh;
+    background: var(--os-bg);
+  }
+
+  /* Top header bar matching Onshape right-panel chrome */
+  .panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 38px;
+    padding: 0 12px;
+    background: var(--os-surface);
+    border-bottom: 1px solid var(--os-border);
+  }
+  .panel-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--os-text);
+    letter-spacing: -0.01em;
+  }
+  .panel-title svg { color: var(--os-blue); flex-shrink: 0; }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--os-text-secondary);
+    padding: 2px 7px;
+    border-radius: 3px;
+    border: 1px solid var(--os-border);
+    background: var(--os-bg);
+  }
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--os-text-muted);
+    flex-shrink: 0;
+  }
+  .status-pill.ok .status-dot { background: var(--os-ok); }
+  .status-pill.warn .status-dot { background: var(--os-warn); }
+  .status-pill.info .status-dot { background: var(--os-blue); }
+
+  /* Inline banners */
+  .banner {
+    margin: 10px 12px 0;
+    padding: 8px 10px;
+    border-radius: var(--radius);
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+  .banner-err {
+    background: var(--os-danger-bg);
+    border: 1px solid var(--os-danger-border);
+    color: var(--os-danger);
+  }
+  .banner-pick {
+    background: var(--os-blue-tint);
+    border: 1px solid var(--os-blue-border);
+    color: #0f3d7a;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  /* Flat CAD sections separated by hairlines */
+  .section {
+    padding: 12px;
+    border-bottom: 1px solid var(--os-divider);
+  }
+  .section-hdr {
     display: flex;
     align-items: center;
     justify-content: space-between;
     margin-bottom: 10px;
     gap: 8px;
   }
-  .hdr h1 { margin: 0; font-size: 14px; font-weight: 700; color: var(--accent); }
-  .badge {
-    display: inline-block;
-    padding: 2px 7px;
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 700;
-  }
-  .badge.ok { background: rgba(16,185,129,0.2); color: #34d399; }
-  .badge.warn { background: rgba(245,158,11,0.2); color: #fbbf24; }
-  .badge.col { background: rgba(239,68,68,0.2); color: #f87171; }
-  .badge.info { background: rgba(56,189,248,0.2); color: #38bdf8; }
-  .card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px;
-    margin-bottom: 10px;
-  }
   .section-title {
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: var(--accent);
-    margin: 0 0 8px;
+    color: var(--os-text-secondary);
+    margin: 0;
+  }
+  .meta-tag {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--os-text-secondary);
+    background: var(--os-surface);
+    border: 1px solid var(--os-border);
+    border-radius: 2px;
+    padding: 1px 6px;
+  }
+  .meta-tag.ok {
+    color: var(--os-ok);
+    background: var(--os-ok-bg);
+    border-color: #b7dfc2;
+  }
+
+  /* Joint blocks */
+  .joint-block {
+    padding-bottom: 10px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid var(--os-divider);
+  }
+  .joint-block:last-of-type {
+    padding-bottom: 0;
+    margin-bottom: 0;
+    border-bottom: none;
+  }
+  .joint-hdr {
     display: flex;
+    align-items: baseline;
     justify-content: space-between;
-    align-items: center;
+    gap: 8px;
+    margin-bottom: 5px;
   }
-  label.fld { display: block; color: var(--muted); font-size: 11px; margin-bottom: 6px; }
-  input, select {
-    width: 100%;
-    background: #0f172a;
-    color: var(--text);
-    border: 1px solid #475569;
-    border-radius: 5px;
-    padding: 5px 7px;
-    font-size: 12px;
-    margin-top: 3px;
-  }
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
-  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-  button {
-    background: #334155;
-    color: var(--text);
-    border: 1px solid #475569;
-    border-radius: 6px;
-    padding: 6px 10px;
+  .joint-name {
     font-size: 12px;
     font-weight: 600;
+    color: var(--os-text);
+  }
+  .joint-axis {
+    font-weight: 400;
+    color: var(--os-text-muted);
+    font-size: 11px;
+    margin-left: 4px;
+  }
+  .joint-hint {
+    font-size: 11px;
+    color: var(--os-text-muted);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+  }
+
+  /* Form controls in Onshape CAD dialog style */
+  label.fld {
+    display: block;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--os-text-secondary);
+    margin: 0;
+  }
+  input[type="text"],
+  input[type="number"],
+  input:not([type]),
+  select {
+    width: 100%;
+    height: 28px;
+    padding: 0 7px;
+    margin-top: 3px;
+    background: var(--os-bg);
+    color: var(--os-text);
+    border: 1px solid var(--os-border-strong);
+    border-radius: var(--radius);
+    font-family: inherit;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    outline: none;
+    transition: border-color 0.12s, box-shadow 0.12s;
+  }
+  input:focus, select:focus {
+    border-color: var(--os-blue);
+    box-shadow: 0 0 0 2px rgba(22, 89, 181, 0.16);
+  }
+  select {
+    padding-right: 22px;
     cursor: pointer;
   }
-  button:hover { background: #475569; }
-  button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
-  button.primary:hover { background: #0369a1; }
-  button.active { background: #0284c7; border-color: #38bdf8; }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .sel-row {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+    margin-bottom: 7px;
+  }
+  .sel-row select { margin-top: 0; flex: 1; min-width: 0; }
+
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+
   .check-inline {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    color: var(--muted);
-    font-size: 11px;
+    font-size: 11.5px;
+    color: var(--os-text-secondary);
+    cursor: pointer;
+    user-select: none;
+  }
+  .check-inline input[type="checkbox"] {
+    width: 13px;
+    height: 13px;
+    margin: 0;
+    accent-color: var(--os-blue);
     cursor: pointer;
   }
-  .check-inline input { width: auto; margin: 0; }
-  .prog-wrap {
-    width: 100%;
-    height: 7px;
-    background: #0f172a;
-    border-radius: 99px;
-    overflow: hidden;
-    margin: 6px 0 4px;
-    border: 1px solid var(--border);
+
+  /* Buttons */
+  button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 10px;
+    background: var(--os-bg);
+    color: var(--os-text);
+    border: 1px solid var(--os-border-strong);
+    border-radius: var(--radius);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.1s, border-color 0.1s;
+    white-space: nowrap;
   }
-  .prog-bar { height: 100%; width: 0%; background: var(--accent); transition: width 0.2s; }
+  button:hover:not(:disabled) {
+    background: var(--os-hover);
+    border-color: #aeb7c2;
+  }
+  button.primary {
+    background: var(--os-blue);
+    border-color: var(--os-blue);
+    color: #ffffff;
+  }
+  button.primary:hover:not(:disabled) {
+    background: var(--os-blue-hover);
+    border-color: var(--os-blue-hover);
+  }
+  button.active {
+    background: var(--os-blue-tint);
+    border-color: var(--os-blue);
+    color: var(--os-blue);
+  }
+  button.pick-btn {
+    padding: 0 8px;
+    font-size: 11.5px;
+    flex-shrink: 0;
+  }
+  button.btn-sm {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* Collapsible options */
+  details.options-box {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--os-divider);
+  }
+  details.options-box summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--os-text-secondary);
+    user-select: none;
+  }
+  details.options-box summary::-webkit-details-marker { display: none; }
+  details.options-box summary .chev {
+    transition: transform 0.12s ease;
+    color: var(--os-text-muted);
+  }
+  details.options-box[open] summary .chev {
+    transform: rotate(90deg);
+  }
+  .options-body {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* Progress bar */
+  .prog-track {
+    width: 100%;
+    height: 3px;
+    background: var(--os-divider);
+    border-radius: 2px;
+    overflow: hidden;
+    margin: 10px 0 5px;
+  }
+  .prog-bar {
+    height: 100%;
+    width: 0%;
+    background: var(--os-blue);
+    transition: width 0.2s ease;
+  }
+  .hint {
+    font-size: 11px;
+    color: var(--os-text-muted);
+    line-height: 1.4;
+  }
+
+  /* 2D map & readout */
+  .legend {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 6px;
+    font-size: 11px;
+    color: var(--os-text-secondary);
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 4px; }
+  .leg-swatch { width: 8px; height: 8px; border-radius: 1px; display: inline-block; }
   #mapCanvas {
     width: 100%;
     height: auto;
     display: block;
-    border-radius: 6px;
+    border: 1px solid var(--os-border);
+    border-radius: var(--radius);
     cursor: crosshair;
-    background: #0f172a;
+    background: #ffffff;
+  }
+  .pose-box {
+    margin-top: 8px;
+    padding: 7px 9px;
+    background: var(--os-surface);
+    border: 1px solid var(--os-divider);
+    border-radius: var(--radius);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--os-text);
+  }
+  .pose-state {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    padding: 1px 5px;
+    border-radius: 2px;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+  .pose-state.ok { background: var(--os-ok-bg); color: var(--os-ok); border: 1px solid #b7dfc2; }
+  .pose-state.col { background: var(--os-danger-bg); color: var(--os-danger); border: 1px solid var(--os-danger-border); }
+  .pose-pairs {
+    margin-top: 3px;
+    font-size: 11px;
+    color: var(--os-danger);
+    word-break: break-word;
   }
   .wp-item {
-    background: #0f172a;
-    border: 1px solid var(--border);
-    border-radius: 5px;
-    padding: 5px 7px;
-    font-size: 11px;
-    margin-bottom: 4px;
     display: flex;
     justify-content: space-between;
+    align-items: center;
+    padding: 5px 8px;
+    margin-bottom: 4px;
+    background: var(--os-bg);
+    border: 1px solid var(--os-border);
+    border-radius: var(--radius);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
     cursor: pointer;
   }
-  .wp-item:hover { border-color: var(--accent); }
-  .hint { color: var(--muted); font-size: 11px; line-height: 1.4; }
-  .err { color: #fca5a5; background: rgba(239,68,68,0.15); border: 1px solid #ef4444; padding: 7px; border-radius: 6px; font-size: 11px; margin-bottom: 8px; }
-  .sel-row { display: flex; gap: 5px; align-items: center; margin-top: 3px; }
-  .sel-row select { margin-top: 0; flex: 1; min-width: 0; }
-  .pick-btn { padding: 5px 8px; font-size: 11px; white-space: nowrap; flex-shrink: 0; }
-  .pick-banner {
-    background: rgba(56,189,248,0.14);
-    border: 1px solid #38bdf8;
-    border-radius: 6px;
-    padding: 6px 8px;
-    margin-bottom: 8px;
-    font-size: 11px;
-    color: #bae6fd;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
+  .wp-item:hover {
+    border-color: var(--os-blue);
+    background: var(--os-blue-tint);
   }
-  .pick-banner button { padding: 3px 7px; font-size: 11px; }
   .hidden { display: none !important; }
-  details summary { cursor: pointer; color: var(--muted); font-size: 11px; margin-top: 4px; }
 </style>
 </head>
 <body>
-  <div class="hdr">
-    <h1>2-DOF Interference Checker</h1>
-    <span id="authBadge" class="badge info">Checking…</span>
-  </div>
+<div class="shell">
+  <header class="panel-header">
+    <h1 class="panel-title">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="13" height="13" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
+        <path d="M5 11.5L11.5 5M5 5h6.5v6.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>Interference Checker</span>
+    </h1>
+    <span id="authBadge" class="status-pill info"><span class="status-dot"></span><span id="authBadgeText">Checking…</span></span>
+  </header>
 
-  <div id="errBox" class="err hidden"></div>
-  <div id="selBanner" class="pick-banner hidden"></div>
+  <div id="errBox" class="banner banner-err hidden"></div>
+  <div id="selBanner" class="banner banner-pick hidden"></div>
 
-  <!-- Auth Card (shown only when OAuth login is required) -->
-  <div id="authCard" class="card hidden">
-    <div class="section-title">Sign In Required</div>
-    <p class="hint">Sign in with your Onshape account to inspect this assembly and generate a 2D (q₁, q₂) collision map.</p>
-    <button id="oauthLoginBtn" class="primary" style="width:100%;">Sign in with Onshape (OAuth2)</button>
-  </div>
+  <!-- Auth Section (shown only when OAuth login is required) -->
+  <section id="authCard" class="section hidden">
+    <div class="section-hdr">
+      <h2 class="section-title">Onshape Authorization</h2>
+    </div>
+    <p class="hint" style="margin:0 0 10px;">Sign in with your Onshape account to inspect assembly mates and compute a 2-DOF collision map.</p>
+    <button id="oauthLoginBtn" class="primary" style="width:100%;">Sign in with Onshape</button>
+  </section>
 
-  <!-- Assembly Setup Card -->
-  <div id="setupCard" class="card">
-    <div class="section-title">
-      <span>Joints &amp; Range</span>
-      <span id="topoBadge" class="badge info">2-DOF</span>
+  <!-- Assembly Setup Section -->
+  <section id="setupCard" class="section">
+    <div class="section-hdr">
+      <h2 class="section-title">Joints &amp; Range</h2>
+      <span id="topoBadge" class="meta-tag">2-DOF</span>
     </div>
 
-    <div id="urlInputWrap" class="hidden">
-      <label class="fld">Onshape Assembly URL (local dev mode)
+    <div id="urlInputWrap" class="hidden" style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--os-divider);">
+      <label class="fld">Assembly URL
         <input id="asmUrlInput" placeholder="https://cad.onshape.com/documents/.../w/.../e/..." />
       </label>
-      <button id="loadUrlBtn" style="width:100%;margin-bottom:8px;">Inspect Assembly Mates</button>
+      <button id="loadUrlBtn" style="width:100%;margin-top:6px;">Inspect assembly</button>
     </div>
 
-    <label class="fld">Joint 1 (Y-axis: Elevator / Shoulder / Stage 1)
-      <div class="sel-row">
-        <select id="j1Select"><option value="">Loading mates…</option></select>
-        <button type="button" id="pickJ1Btn" class="pick-btn" title="Click a mate in Onshape's left tree">🎯 Pick</button>
+    <div class="joint-block">
+      <div class="joint-hdr">
+        <span class="joint-name">Joint 1<span class="joint-axis">Y-axis</span></span>
+        <span class="joint-hint" id="j1UnitHint">in</span>
       </div>
-    </label>
-    <div class="grid3">
-      <label class="fld">Min <input id="q1Min" type="number" step="any" value="0" /></label>
-      <label class="fld">Max <input id="q1Max" type="number" step="any" value="30" /></label>
-      <label class="fld">Steps <input id="q1Steps" type="number" min="5" max="301" value="61" /></label>
-    </div>
-    <div class="row" style="margin-bottom:8px;">
-      <label class="check-inline"><input type="checkbox" id="inv1" /> Invert</label>
-      <span class="hint" id="j1UnitHint" style="margin-left:auto;">Unit: in</span>
-    </div>
-
-    <label class="fld">Joint 2 (X-axis: Arm / Elbow / Stage 2)
       <div class="sel-row">
-        <select id="j2Select"><option value="">Loading mates…</option></select>
-        <button type="button" id="pickJ2Btn" class="pick-btn" title="Click a mate in Onshape's left tree">🎯 Pick</button>
+        <select id="j1Select" aria-label="Joint 1 mate"><option value="">Loading mates…</option></select>
+        <button type="button" id="pickJ1Btn" class="pick-btn" title="Select mate from Onshape feature tree">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="4.5" stroke="currentColor" stroke-width="1.3"/>
+            <path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          </svg>
+          <span>Pick</span>
+        </button>
       </div>
-    </label>
-    <div class="grid3">
-      <label class="fld">Min <input id="q2Min" type="number" step="any" value="-180" /></label>
-      <label class="fld">Max <input id="q2Max" type="number" step="any" value="180" /></label>
-      <label class="fld">Steps <input id="q2Steps" type="number" min="5" max="721" value="121" /></label>
-    </div>
-    <div class="row" style="margin-bottom:6px;">
-      <label class="check-inline"><input type="checkbox" id="inv2" /> Invert</label>
-      <span class="hint" id="j2UnitHint" style="margin-left:auto;">Unit: deg</span>
+      <div class="grid3">
+        <label class="fld">Min <input id="q1Min" type="number" step="any" value="0" /></label>
+        <label class="fld">Max <input id="q1Max" type="number" step="any" value="30" /></label>
+        <label class="fld">Steps <input id="q1Steps" type="number" min="5" max="301" value="61" /></label>
+      </div>
+      <div class="row" style="margin-top:6px;">
+        <label class="check-inline"><input type="checkbox" id="inv1" /> Invert direction</label>
+      </div>
     </div>
 
-    <details>
-      <summary>Advanced (topology, clearance, ignore parts)</summary>
-      <div style="margin-top:8px;">
+    <div class="joint-block">
+      <div class="joint-hdr">
+        <span class="joint-name">Joint 2<span class="joint-axis">X-axis</span></span>
+        <span class="joint-hint" id="j2UnitHint">deg</span>
+      </div>
+      <div class="sel-row">
+        <select id="j2Select" aria-label="Joint 2 mate"><option value="">Loading mates…</option></select>
+        <button type="button" id="pickJ2Btn" class="pick-btn" title="Select mate from Onshape feature tree">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="4.5" stroke="currentColor" stroke-width="1.3"/>
+            <path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          </svg>
+          <span>Pick</span>
+        </button>
+      </div>
+      <div class="grid3">
+        <label class="fld">Min <input id="q2Min" type="number" step="any" value="-180" /></label>
+        <label class="fld">Max <input id="q2Max" type="number" step="any" value="180" /></label>
+        <label class="fld">Steps <input id="q2Steps" type="number" min="5" max="721" value="121" /></label>
+      </div>
+      <div class="row" style="margin-top:6px;">
+        <label class="check-inline"><input type="checkbox" id="inv2" /> Invert direction</label>
+      </div>
+    </div>
+
+    <details class="options-box">
+      <summary>
+        <svg class="chev" width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+          <path d="M3 2l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Options</span>
+      </summary>
+      <div class="options-body">
         <div class="grid2">
           <label class="fld">Topology
             <select id="topoSelect">
               <option value="auto" selected>Auto-detect</option>
-              <option value="serial">Serial (base→L1→L2)</option>
-              <option value="parallel">Parallel (independent)</option>
+              <option value="serial">Serial (Base → L1 → L2)</option>
+              <option value="parallel">Parallel (Independent)</option>
             </select>
           </label>
-          <label class="fld">Mode
+          <label class="fld">Evaluation
             <select id="fastSelect">
-              <option value="true" selected>Fast exact binary</option>
+              <option value="true" selected>Fast binary collision</option>
               <option value="false">Exact clearance</option>
             </select>
           </label>
         </div>
-        <label class="fld">Ignore Parts (comma-separated globs)
+        <label class="fld">Ignore parts (comma-separated patterns)
           <input id="ignoreInput" value="*Bearing*,*Bolt*,*Screw*,*Washer*,*Nut*,*Rivet*" />
         </label>
-        <div class="row">
-          <label class="check-inline"><input type="checkbox" id="chkL2S" checked /> Link2 vs Base</label>
-          <label class="check-inline"><input type="checkbox" id="chkL2L1" checked /> Link2 vs Link1</label>
-          <label class="check-inline"><input type="checkbox" id="chkL1S" /> Link1 vs Base</label>
+        <div class="row" style="gap:10px;">
+          <label class="check-inline"><input type="checkbox" id="chkL2S" checked /> Link 2 vs Base</label>
+          <label class="check-inline"><input type="checkbox" id="chkL2L1" checked /> Link 2 vs Link 1</label>
+          <label class="check-inline"><input type="checkbox" id="chkL1S" /> Link 1 vs Base</label>
         </div>
       </div>
     </details>
 
-    <div class="row" style="margin-top:10px;">
-      <button id="runBtn" class="primary" style="flex:1;" disabled>Run Sweep</button>
-      <button id="popoutBtn" disabled>Full 3D ↗</button>
+    <div class="row" style="margin-top:12px;">
+      <button id="runBtn" class="primary" style="flex:1;" disabled>Run sweep</button>
+      <button id="popoutBtn" disabled>
+        <span>Open 3D</span>
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M9.5 2.5H13.5V6.5M13.5 2.5L7.5 8.5M12 9.5V13a.5.5 0 0 1-.5.5H3a.5.5 0 0 1-.5-.5V4.5A.5.5 0 0 1 3 4h3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
     </div>
 
-    <div id="progWrap" class="hidden" style="margin-top:6px;">
-      <div class="prog-wrap"><div id="progBar" class="prog-bar"></div></div>
+    <div id="progWrap" class="hidden">
+      <div class="prog-track"><div id="progBar" class="prog-bar"></div></div>
       <div id="progText" class="hint">Starting…</div>
     </div>
-  </div>
+  </section>
 
   <!-- Interactive 2D Collision Map + Minimal Straight-Line Path Planner -->
-  <div id="mapCard" class="card hidden">
-    <div class="section-title">
-      <span>2D Collision Map</span>
-      <span id="mapStats" class="badge ok"></span>
+  <section id="mapCard" class="section hidden" style="border-bottom:none;">
+    <div class="section-hdr" style="margin-bottom:6px;">
+      <h2 class="section-title">Configuration Space</h2>
+      <span id="mapStats" class="meta-tag ok"></span>
     </div>
-    <canvas id="mapCanvas" width="340" height="250"></canvas>
+    <div class="legend">
+      <span class="leg-item"><span class="leg-swatch" style="background:#2da44e;"></span>Safe</span>
+      <span class="leg-item"><span class="leg-swatch" style="background:#d4a72c;"></span>Margin</span>
+      <span class="leg-item"><span class="leg-swatch" style="background:#cf222e;"></span>Collision</span>
+    </div>
+    <canvas id="mapCanvas" width="340" height="248"></canvas>
+
+    <div id="poseLine" class="pose-box">Hover or click a cell on the map to inspect a pose.</div>
+
     <div class="row" style="margin-top:8px;">
-      <button id="pathBtn" style="flex:1;">Path Planner: Off</button>
+      <button id="pathBtn" style="flex:1;">Path planner: Off</button>
       <button id="clearPathBtn">Clear</button>
       <button id="copyWpBtn" class="hidden">Copy JSON</button>
     </div>
-    <div id="poseLine" class="hint" style="margin-top:8px;">Click or hover a point on the map.</div>
-    <button id="driveBtn" style="width:100%;margin-top:6px;" class="hidden">Move Onshape Assembly to Selected Pose</button>
+
+    <button id="driveBtn" style="width:100%;margin-top:6px;" class="hidden">Drive assembly to pose</button>
     <div id="pathSummary" class="hint" style="margin-top:8px;"></div>
     <div id="wpList" style="margin-top:4px;"></div>
-  </div>
+  </section>
+</div>
 
 <script>
 const QP = new URLSearchParams(window.location.search);
@@ -1128,6 +1523,24 @@ let pathMode = false;
 let pathStart = null;
 let pathGoal = null;
 let minimalWps = null;
+
+const PICK_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="4.5" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+
+function setAuthBadge(state, label) {
+  const badge = document.getElementById("authBadge");
+  const text = document.getElementById("authBadgeText");
+  badge.className = `status-pill ${state}`;
+  text.textContent = label;
+}
+
+function handleUnauthorized(msg) {
+  sessionToken = "";
+  sessionStorage.removeItem("ic_session_token");
+  setAuthBadge("warn", "Signed out");
+  document.getElementById("authCard").classList.remove("hidden");
+  document.getElementById("setupCard").classList.add("hidden");
+  showError(msg || "Session expired. Please sign in with Onshape again.");
+}
 
 function getOnshapeOrigin() {
   const s = (QP.get("server") || "").trim();
@@ -1165,13 +1578,13 @@ function setPickMode(slot) {
   const b2 = document.getElementById("pickJ2Btn");
   b1.classList.toggle("active", pickingSlot === 1);
   b2.classList.toggle("active", pickingSlot === 2);
-  b1.textContent = pickingSlot === 1 ? "Picking…" : "🎯 Pick";
-  b2.textContent = pickingSlot === 2 ? "Picking…" : "🎯 Pick";
+  b1.innerHTML = pickingSlot === 1 ? "<span>Picking…</span>" : `${PICK_ICON_SVG}<span>Pick</span>`;
+  b2.innerHTML = pickingSlot === 2 ? "<span>Picking…</span>" : `${PICK_ICON_SVG}<span>Pick</span>`;
 
   const banner = document.getElementById("selBanner");
   if (pickingSlot) {
-    banner.innerHTML = `<span>Click a <strong>Slider</strong> or <strong>Revolute</strong> mate in Onshape's left tree for <strong>Joint ${pickingSlot}</strong>…</span>` +
-      `<button type="button" id="cancelPickBtn">Cancel</button>`;
+    banner.innerHTML = `<span>Select a <strong>Slider</strong> or <strong>Revolute</strong> mate in the Onshape feature tree for <strong>Joint ${pickingSlot}</strong>.</span>` +
+      `<button type="button" class="btn-sm" id="cancelPickBtn">Cancel</button>`;
     banner.classList.remove("hidden");
     document.getElementById("cancelPickBtn").addEventListener("click", () => setPickMode(null));
   } else {
@@ -1238,7 +1651,7 @@ function applyPickedMate(slot, mate) {
   updateJointDefaults(slot, true);
   setPickMode(null);
   const banner = document.getElementById("selBanner");
-  banner.innerHTML = `<span>Selected <strong>${mate.name}</strong> for Joint ${slot} ✓</span>`;
+  banner.innerHTML = `<span>Assigned <strong>${mate.name}</strong> to Joint ${slot}.</span>`;
   banner.classList.remove("hidden");
   setTimeout(() => { if (!pickingSlot) banner.classList.add("hidden"); }, 2200);
 }
@@ -1250,15 +1663,15 @@ function handleOnshapeSelection(data) {
     if (pickingSlot === 1 || pickingSlot === 2) {
       applyPickedMate(pickingSlot, matched);
     } else {
-      banner.innerHTML = `<span>Tree selection: <strong>${matched.name}</strong></span>` +
-        `<span style="display:flex;gap:4px;"><button type="button" id="setSelJ1">Set J1</button><button type="button" id="setSelJ2">Set J2</button></span>`;
+      banner.innerHTML = `<span>Selected: <strong>${matched.name}</strong></span>` +
+        `<span style="display:flex;gap:4px;"><button type="button" class="btn-sm" id="setSelJ1">Joint 1</button><button type="button" class="btn-sm" id="setSelJ2">Joint 2</button></span>`;
       banner.classList.remove("hidden");
       document.getElementById("setSelJ1").addEventListener("click", () => applyPickedMate(1, matched));
       document.getElementById("setSelJ2").addEventListener("click", () => applyPickedMate(2, matched));
     }
   } else if (pickingSlot) {
-    banner.innerHTML = `<span>Clicked item isn't a Slider/Revolute mate — click a Slider or Revolute mate in Onshape's left tree.</span>` +
-      `<button type="button" id="cancelPickBtn">Cancel</button>`;
+    banner.innerHTML = `<span>Selection is not a Slider or Revolute mate.</span>` +
+      `<button type="button" class="btn-sm" id="cancelPickBtn">Cancel</button>`;
     banner.classList.remove("hidden");
     document.getElementById("cancelPickBtn").addEventListener("click", () => setPickMode(null));
   }
@@ -1351,7 +1764,7 @@ function updateJointDefaults(slot, autoInvert = true) {
   document.getElementById(slot === 1 ? "q1Steps" : "q2Steps").value = String(steps);
 
   const curVal = m.value !== null ? (inv ? -m.value : m.value) : null;
-  const limTxt = fromLimits ? `CAD limits: ${Number(qMin.toFixed(2))}..${Number(qMax.toFixed(2))} ${unit}` : `Default range (${unit})`;
+  const limTxt = fromLimits ? `${Number(qMin.toFixed(2))}..${Number(qMax.toFixed(2))} ${unit}` : `${unit}`;
   const posTxt = curVal !== null ? ` · now ${Number(curVal.toFixed(2))} ${unit}` : "";
   document.getElementById(slot === 1 ? "j1UnitHint" : "j2UnitHint").textContent = `${limTxt}${posTxt}`;
 }
@@ -1371,7 +1784,7 @@ function flipSlotBoundsOnInvert(slot) {
     const inv = document.getElementById(slot === 1 ? "inv1" : "inv2").checked;
     const curVal = m.value !== null ? (inv ? -m.value : m.value) : null;
     const posTxt = curVal !== null ? ` · now ${Number(curVal.toFixed(2))} ${unit}` : "";
-    document.getElementById(slot === 1 ? "j1UnitHint" : "j2UnitHint").textContent = `Range: ${minEl.value}..${maxEl.value} ${unit}${posTxt}`;
+    document.getElementById(slot === 1 ? "j1UnitHint" : "j2UnitHint").textContent = `${minEl.value}..${maxEl.value} ${unit}${posTxt}`;
   }
 }
 
@@ -1387,6 +1800,7 @@ async function inspectAssembly() {
   try {
     const r = await fetch(`/api/inspect?${qs.toString()}`, { headers: authHeaders() });
     const data = await r.json();
+    if (r.status === 401) { handleUnauthorized(data.detail); return; }
     if (!r.ok) throw new Error(data.detail || "Inspect failed");
 
     matesList = data.movable_mates || [];
@@ -1415,7 +1829,7 @@ async function inspectAssembly() {
     }
     updateJointDefaults(1);
     updateJointDefaults(2);
-    document.getElementById("topoBadge").textContent = data.topology.toUpperCase();
+    document.getElementById("topoBadge").textContent = data.topology.charAt(0).toUpperCase() + data.topology.slice(1);
     document.getElementById("runBtn").disabled = data.movable_mates.length < 2;
   } catch (e) {
     showError(e.message);
@@ -1426,19 +1840,17 @@ async function initAuth() {
   try {
     const r = await fetch("/api/auth/status", { headers: authHeaders() });
     const st = await r.json();
-    const badge = document.getElementById("authBadge");
     if (st.authenticated) {
-      badge.textContent = st.mode === "oauth" ? "OAuth2" : "Local API Key";
-      badge.className = "badge ok";
+      setAuthBadge("ok", st.mode === "oauth" ? "Connected" : "API key");
       document.getElementById("authCard").classList.add("hidden");
+      document.getElementById("setupCard").classList.remove("hidden");
       if (!QP.get("documentId") && !QP.get("url")) {
         document.getElementById("urlInputWrap").classList.remove("hidden");
       } else {
         await inspectAssembly();
       }
     } else {
-      badge.textContent = "Signed Out";
-      badge.className = "badge warn";
+      setAuthBadge("warn", "Signed out");
       document.getElementById("authCard").classList.remove("hidden");
       document.getElementById("setupCard").classList.add("hidden");
     }
@@ -1453,6 +1865,7 @@ window.addEventListener("message", (ev) => {
     if (ev.data && ev.data.type === "ic_onshape_auth" && ev.data.sessionToken) {
       sessionToken = ev.data.sessionToken;
       sessionStorage.setItem("ic_session_token", sessionToken);
+      showError(null);
       document.getElementById("setupCard").classList.remove("hidden");
       initAuth();
     }
@@ -1512,12 +1925,18 @@ document.getElementById("runBtn").addEventListener("click", async () => {
 
   document.getElementById("runBtn").disabled = true;
   document.getElementById("progWrap").classList.remove("hidden");
-  document.getElementById("progBar").style.width = "5%";
+  document.getElementById("progBar").style.width = "4%";
   document.getElementById("progText").textContent = "Submitting sweep…";
 
   try {
     const r = await fetch("/api/sweep", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
     const data = await r.json();
+    if (r.status === 401) {
+      document.getElementById("runBtn").disabled = false;
+      document.getElementById("progWrap").classList.add("hidden");
+      handleUnauthorized(data.detail);
+      return;
+    }
     if (!r.ok) throw new Error(data.detail || "Failed to start sweep");
     currentJobId = data.job_id;
     pollJob(currentJobId);
@@ -1531,6 +1950,11 @@ async function pollJob(jobId) {
   try {
     const r = await fetch(`/api/jobs/${jobId}`, { headers: authHeaders() });
     const st = await r.json();
+    if (r.status === 401) {
+      document.getElementById("runBtn").disabled = false;
+      handleUnauthorized(st.detail);
+      return;
+    }
     if (!r.ok) throw new Error(st.detail || "Polling failed");
     document.getElementById("progBar").style.width = `${Math.round(st.progress * 100)}%`;
     document.getElementById("progText").textContent = st.stage;
@@ -1561,7 +1985,7 @@ document.getElementById("popoutBtn").addEventListener("click", () => {
 // ---------------- Compact 2D Map + Minimal Straight-Line Planner ----------------
 const mapCanvas = document.getElementById("mapCanvas");
 const mctx = mapCanvas.getContext("2d");
-const PAD = { left: 40, right: 10, top: 10, bottom: 28 };
+const PAD = { left: 38, right: 10, top: 10, bottom: 26 };
 const PW = mapCanvas.width - PAD.left - PAD.right;
 const PH = mapCanvas.height - PAD.top - PAD.bottom;
 
@@ -1667,12 +2091,13 @@ function loadSweepResult(payload, canDrive) {
   lockedCell = { ix: Math.floor(DATA.x_values.length / 2), it: Math.floor(DATA.theta_values.length / 2) };
   document.getElementById("mapCard").classList.remove("hidden");
   document.getElementById("driveBtn").classList.toggle("hidden", !canDrive);
-  document.getElementById("topoBadge").textContent = (DATA.axes?.topology || "serial").toUpperCase();
+  const topo = (DATA.axes?.topology || "serial");
+  document.getElementById("topoBadge").textContent = topo.charAt(0).toUpperCase() + topo.slice(1);
 
   const pct = (100 * DATA.summary.safe_poses / Math.max(1, DATA.summary.total_poses)).toFixed(1);
-  document.getElementById("mapStats").textContent = `Safe ${pct}%`;
+  document.getElementById("mapStats").textContent = `${pct}% safe`;
 
-  // Pre-render heatmap offscreen (1px-per-cell ImageData)
+  // Pre-render heatmap offscreen (1px-per-cell ImageData) in clean Onshape-compatible palette
   const nx = DATA.x_values.length, nt = DATA.theta_values.length;
   heatmapOffscreen = document.createElement("canvas");
   heatmapOffscreen.width = Math.max(1, nt); heatmapOffscreen.height = Math.max(1, nx);
@@ -1683,7 +2108,7 @@ function loadSweepResult(payload, canDrive) {
   const pack = (r, g, b) => isLE
     ? ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0
     : ((r << 24) | (g << 16) | (b << 8) | 255) >>> 0;
-  const cCol = pack(220, 38, 38), cMarg = pack(245, 158, 11), cSafe = pack(16, 185, 129);
+  const cCol = pack(207, 34, 46), cMarg = pack(212, 167, 44), cSafe = pack(45, 164, 78);
   for (let ix = 0; ix < nx; ix++) {
     const rowOff = (nx - 1 - ix) * nt;
     const colRow = DATA.collision_grid[ix];
@@ -1708,47 +2133,56 @@ function cellCenter(ix, it) {
 function renderPanelMap() {
   if (!DATA || !heatmapOffscreen) return;
   const nx = DATA.x_values.length, nt = DATA.theta_values.length;
-  mctx.fillStyle = "#0f172a";
+  mctx.fillStyle = "#ffffff";
   mctx.fillRect(0, 0, mapCanvas.width, mapCanvas.height);
   const prevSmooth = mctx.imageSmoothingEnabled;
   mctx.imageSmoothingEnabled = false;
   mctx.drawImage(heatmapOffscreen, PAD.left, PAD.top, PW, PH);
   mctx.imageSmoothingEnabled = prevSmooth;
-  mctx.strokeStyle = "#475569";
-  mctx.strokeRect(PAD.left, PAD.top, PW, PH);
+  mctx.strokeStyle = "#c4cbd2";
+  mctx.lineWidth = 1;
+  mctx.strokeRect(PAD.left + 0.5, PAD.top + 0.5, PW - 1, PH - 1);
 
-  // Minimal axis labels
-  mctx.fillStyle = "#cbd5e1";
-  mctx.font = "10px ui-sans-serif, sans-serif";
+  // Clean CAD axis labels
+  mctx.fillStyle = "#57606a";
+  mctx.font = "10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
   mctx.textAlign = "center";
   const ax = DATA.axes || { q1_label: "q1", q2_label: "q2", q1_unit: DATA.units.x, q2_unit: DATA.units.theta };
   mctx.fillText(`${ax.q2_label} (${ax.q2_unit})`, PAD.left + PW / 2, mapCanvas.height - 6);
+  mctx.textAlign = "left";
+  mctx.fillText(DATA.theta_values[0].toFixed(0), PAD.left, mapCanvas.height - 6);
   mctx.textAlign = "right";
-  mctx.fillText(DATA.x_values[nx - 1].toFixed(0), PAD.left - 4, PAD.top + 8);
-  mctx.fillText(DATA.x_values[0].toFixed(0), PAD.left - 4, PAD.top + PH);
+  mctx.fillText(DATA.theta_values[nt - 1].toFixed(0), PAD.left + PW, mapCanvas.height - 6);
+  mctx.fillText(DATA.x_values[nx - 1].toFixed(0), PAD.left - 5, PAD.top + 9);
+  mctx.fillText(DATA.x_values[0].toFixed(0), PAD.left - 5, PAD.top + PH);
 
   if (minimalWps && minimalWps.length > 1) {
-    mctx.strokeStyle = "#0f172a"; mctx.lineWidth = 4;
+    mctx.strokeStyle = "#ffffff"; mctx.lineWidth = 4;
     mctx.beginPath();
     minimalWps.forEach((w, i) => { const c = cellCenter(w.ix, w.it); i ? mctx.lineTo(c.cx, c.cy) : mctx.moveTo(c.cx, c.cy); });
     mctx.stroke();
-    mctx.strokeStyle = "#38bdf8"; mctx.lineWidth = 2;
+    mctx.strokeStyle = "#1659b5"; mctx.lineWidth = 2;
     mctx.stroke();
     minimalWps.forEach((w, i) => {
       const c = cellCenter(w.ix, w.it);
-      mctx.fillStyle = i === 0 ? "#22d3ee" : (i === minimalWps.length - 1 ? "#a855f7" : "#fff");
-      mctx.beginPath(); mctx.arc(c.cx, c.cy, 4.5, 0, Math.PI * 2); mctx.fill();
+      mctx.fillStyle = i === 0 ? "#1659b5" : (i === minimalWps.length - 1 ? "#1f2328" : "#ffffff");
+      mctx.strokeStyle = "#1659b5";
+      mctx.lineWidth = 1.5;
+      mctx.beginPath(); mctx.arc(c.cx, c.cy, 4, 0, Math.PI * 2); mctx.fill(); mctx.stroke();
     });
   } else if (pathStart) {
     const c = cellCenter(pathStart.ix, pathStart.it);
-    mctx.fillStyle = "#22d3ee"; mctx.beginPath(); mctx.arc(c.cx, c.cy, 4.5, 0, Math.PI * 2); mctx.fill();
+    mctx.fillStyle = "#1659b5"; mctx.strokeStyle = "#ffffff"; mctx.lineWidth = 1.5;
+    mctx.beginPath(); mctx.arc(c.cx, c.cy, 4.5, 0, Math.PI * 2); mctx.fill(); mctx.stroke();
   }
 
   const active = hoverCell || lockedCell;
   if (active) {
     const c = cellCenter(active.ix, active.it);
-    mctx.strokeStyle = "#ffffff"; mctx.lineWidth = 1.5;
-    mctx.strokeRect(c.cx - 3, c.cy - 3, 6, 6);
+    mctx.strokeStyle = "#ffffff"; mctx.lineWidth = 2.5;
+    mctx.strokeRect(c.cx - 3.5, c.cy - 3.5, 7, 7);
+    mctx.strokeStyle = "#1f2328"; mctx.lineWidth = 1;
+    mctx.strokeRect(c.cx - 3.5, c.cy - 3.5, 7, 7);
   }
 }
 
@@ -1759,9 +2193,9 @@ function updatePoseReadout(cell) {
   const q1 = DATA.x_values[cell.ix], q2 = DATA.theta_values[cell.it];
   const pairs = DATA.colliding_pair_ids[cell.ix][cell.it].map(id => DATA.pair_labels[id]);
   document.getElementById("poseLine").innerHTML =
-    `<span class="badge ${col ? "col" : "ok"}">${col ? "COLLISION" : "SAFE"}</span> ` +
-    `<strong>${ax.q1_label}=${q1.toFixed(2)} ${ax.q1_unit}</strong>, <strong>${ax.q2_label}=${q2.toFixed(1)} ${ax.q2_unit}</strong>` +
-    (pairs.length ? `<div style="color:#fca5a5;margin-top:3px;">${pairs[0]}${pairs.length > 1 ? ` (+${pairs.length - 1} more)` : ""}</div>` : "");
+    `<span class="pose-state ${col ? "col" : "ok"}">${col ? "COLLISION" : "SAFE"}</span>` +
+    `<strong>${ax.q1_label}</strong> ${q1.toFixed(2)} ${ax.q1_unit} · <strong>${ax.q2_label}</strong> ${q2.toFixed(1)} ${ax.q2_unit}` +
+    (pairs.length ? `<div class="pose-pairs">${pairs[0]}${pairs.length > 1 ? ` (+${pairs.length - 1} more)` : ""}</div>` : "");
 }
 
 function evToCell(e) {
@@ -1807,16 +2241,16 @@ function renderPathPanel() {
   list.innerHTML = "";
   copyBtn.classList.add("hidden");
   if (!pathStart) { sum.textContent = "Click Start and Goal points on the map."; return; }
-  if (!pathGoal) { sum.textContent = "Now click a Goal point on the map."; return; }
-  if (!minimalWps) { sum.innerHTML = `<span class="badge col">No collision-free path</span>`; return; }
+  if (!pathGoal) { sum.textContent = "Click a Goal point on the map."; return; }
+  if (!minimalWps) { sum.innerHTML = `<span class="pose-state col">No collision-free path</span>`; return; }
 
   const segs = minimalWps.length - 1;
   const ax = DATA.axes || { q1_unit: DATA.units.x, q2_unit: DATA.units.theta };
-  sum.innerHTML = `Minimal path: <span class="badge ok">${segs} straight segment${segs === 1 ? "" : "s"}</span>`;
+  sum.innerHTML = `Minimal path: <span class="pose-state ok">${segs} segment${segs === 1 ? "" : "s"}</span>`;
   minimalWps.forEach((w, i) => {
     const d = document.createElement("div");
     d.className = "wp-item";
-    d.innerHTML = `<strong>#${i} ${i === 0 ? "Start" : (i === segs ? "Goal" : "Turn")}</strong>` +
+    d.innerHTML = `<strong>${i === 0 ? "Start" : (i === segs ? "Goal" : `Turn ${i}`)}</strong>` +
       `<span>${DATA.x_values[w.ix].toFixed(2)} ${ax.q1_unit}, ${DATA.theta_values[w.it].toFixed(1)} ${ax.q2_unit}</span>`;
     d.addEventListener("click", () => { lockedCell = w; updatePoseReadout(w); renderPanelMap(); });
     list.appendChild(d);
@@ -1826,7 +2260,7 @@ function renderPathPanel() {
 
 document.getElementById("pathBtn").addEventListener("click", (e) => {
   pathMode = !pathMode;
-  e.target.textContent = pathMode ? "Path Planner: On" : "Path Planner: Off";
+  e.target.textContent = pathMode ? "Path planner: On" : "Path planner: Off";
   e.target.classList.toggle("active", pathMode);
   if (pathMode) renderPathPanel();
 });
@@ -1851,7 +2285,7 @@ document.getElementById("driveBtn").addEventListener("click", async () => {
   if (!currentJobId || !lockedCell || !DATA) return;
   showError(null);
   const btn = document.getElementById("driveBtn");
-  btn.disabled = true; btn.textContent = "Moving Onshape Assembly…";
+  btn.disabled = true; btn.textContent = "Updating assembly…";
   try {
     const r = await fetch("/api/set-pose", {
       method: "POST",
@@ -1864,12 +2298,18 @@ document.getElementById("driveBtn").addEventListener("click", async () => {
       }),
     });
     const d = await r.json();
+    if (r.status === 401) {
+      btn.textContent = "Drive assembly to pose";
+      btn.disabled = false;
+      handleUnauthorized(d.detail);
+      return;
+    }
     if (!r.ok) throw new Error(d.detail || "Failed to update Onshape mates");
-    btn.textContent = "Moved Assembly ✓";
-    setTimeout(() => { btn.textContent = "Move Onshape Assembly to Selected Pose"; btn.disabled = false; }, 1200);
+    btn.textContent = "Assembly updated";
+    setTimeout(() => { btn.textContent = "Drive assembly to pose"; btn.disabled = false; }, 1200);
   } catch (e) {
     showError(e.message);
-    btn.textContent = "Move Onshape Assembly to Selected Pose";
+    btn.textContent = "Drive assembly to pose";
     btn.disabled = false;
   }
 });

@@ -347,3 +347,50 @@ def test_mate_limits_extraction_and_inspect_ranges(tmp_path: Path) -> None:
         assert mates["m_rev"]["limit_max"] == 135.0
         assert "-45..135 deg" in mates["m_rev"]["label"]
 
+
+def test_session_persistence_across_restart_and_bounded_json(tmp_path: Path) -> None:
+    """OAuth sessions survive worker restarts via disk store, and oversized JSON falls back cleanly."""
+    import interference_checker.server as srv
+    from interference_checker.onshape import OnshapeClient, _PayloadTooLargeError
+
+    cache_dir = tmp_path / "persist_cache"
+    app1 = create_app(cache_dir=str(cache_dir))
+    srv._SESSIONS["test_sid_123"] = srv.OAuthSession(
+        access_token="tok_abc",
+        refresh_token="ref_xyz",
+        expires_at=time.time() + 3600,
+    )
+    srv._save_persisted_sessions()
+    assert (cache_dir / "_sessions.json").is_file()
+
+    # Simulate worker restart wiping in-memory dicts
+    srv._SESSIONS.clear()
+    app2 = create_app(cache_dir=str(cache_dir))
+    c2 = app2.test_client()
+    r = c2.get("/api/auth/status", headers={"X-Session-Token": "test_sid_123"})
+    assert r.status_code == 200
+    assert r.get_json()["authenticated"] is True
+    assert r.get_json()["mode"] == "oauth"
+
+    # Verify _request_json_bounded aborts streaming if payload exceeds max_bytes
+    class _FakeStreamResp:
+        headers: dict[str, str] = {}
+        closed = False
+
+        def iter_content(self, chunk_size: int = 1024):
+            yield b"x" * 200
+            yield b"y" * 200
+
+        def close(self) -> None:
+            self.closed = True
+
+    cli = OnshapeClient(access_token="dummy")
+    fake_resp = _FakeStreamResp()
+    with patch.object(cli, "_request", return_value=fake_resp):
+        try:
+            cli._request_json_bounded("/fake", max_bytes=250)
+            raise AssertionError("Expected _PayloadTooLargeError")
+        except _PayloadTooLargeError:
+            assert fake_resp.closed is True
+
+

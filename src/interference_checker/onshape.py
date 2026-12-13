@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import quote, urlparse
 import hashlib
 import io
+import json
 import os
 import re
 import threading
@@ -77,6 +78,10 @@ class OnshapeAPIError(RuntimeError):
     """Raised when an Onshape REST API call fails."""
 
 
+class _PayloadTooLargeError(OnshapeAPIError):
+    """Raised when a streamed JSON tessellation response exceeds the safe memory cap."""
+
+
 class OnshapeClient:
     """Minimal, reliable Onshape REST API v6 client supporting Basic Auth API keys or OAuth2 Bearer tokens."""
 
@@ -105,9 +110,14 @@ class OnshapeClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._base_host = urlparse(self.base_url).hostname or "cad.onshape.com"
-        self._session = requests.Session()
-        if not self.access_token:
-            self._session.auth = (self.access_key, self.secret_key)
+        self._local = threading.local()
+
+    def _http(self) -> requests.Session:
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._local.session = sess
+        return sess
 
     def _is_trusted_redirect_host(self, url: str) -> bool:
         host = (urlparse(url).hostname or "").lower()
@@ -132,55 +142,102 @@ class OnshapeClient:
         json_body: Any | None = None,
         accept: str = "application/json",
         max_retries: int = 4,
+        timeout: float | None = None,
+        stream: bool = False,
     ) -> requests.Response:
         url = path if path.startswith("http") else f"{self.base_url}{path}"
         base_headers = {"Accept": accept}
         if json_body is not None:
             base_headers["Content-Type"] = "application/json"
+        req_timeout = self.timeout if timeout is None else timeout
+        http = self._http()
 
         for attempt in range(max_retries + 1):
             hdrs, auth = self._auth_kwargs(url, base_headers)
-            resp = requests.request(
+            resp = http.request(
                 method,
                 url,
                 params=params,
                 json=json_body,
                 headers=hdrs,
                 auth=auth,
-                timeout=self.timeout,
+                timeout=req_timeout,
                 allow_redirects=False,
+                stream=stream,
             )
 
             # Follow up to 5 redirects while preserving Auth for trusted Onshape hosts.
             redirects = 0
             while resp.status_code in (301, 302, 303, 307, 308) and "Location" in resp.headers:
+                resp.close()
                 redirects += 1
                 if redirects > 5:
                     raise OnshapeAPIError(f"Too many redirects requesting {url}")
                 target = resp.headers["Location"]
                 r_hdrs, r_auth = self._auth_kwargs(target, {"Accept": accept})
-                resp = requests.get(
+                resp = http.get(
                     target,
                     headers=r_hdrs,
                     auth=r_auth,
-                    timeout=self.timeout,
+                    timeout=req_timeout,
                     allow_redirects=False,
+                    stream=stream,
                 )
 
             if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_retries:
                 retry_after = resp.headers.get("Retry-After")
+                resp.close()
                 delay = float(retry_after) if retry_after and retry_after.isdigit() else (0.5 * (2**attempt))
                 time.sleep(min(delay, 10.0))
                 continue
 
             if resp.status_code >= 400:
                 snippet = resp.text[:400] if resp.text else ""
+                resp.close()
                 raise OnshapeAPIError(
                     f"Onshape API {method} {path} failed with HTTP {resp.status_code}: {snippet}"
                 )
             return resp
 
         raise OnshapeAPIError(f"Onshape API {method} {path} failed after {max_retries} retries")
+
+    def _request_json_bounded(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        max_bytes: int = 12 * 1024 * 1024,
+        timeout: float = 25.0,
+        max_retries: int = 1,
+    ) -> Any:
+        """Stream a JSON response up to `max_bytes`; abort early so huge tessellations fall back to binary STL."""
+        resp = self._request(
+            "GET",
+            path,
+            params=params,
+            accept="application/json",
+            max_retries=max_retries,
+            timeout=timeout,
+            stream=True,
+        )
+        try:
+            cl = resp.headers.get("Content-Length")
+            if cl and cl.isdigit() and int(cl) > max_bytes:
+                raise _PayloadTooLargeError(f"Tessellation JSON exceeds {max_bytes} bytes ({cl} bytes)")
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=131072):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise _PayloadTooLargeError(f"Tessellation JSON exceeded {max_bytes} bytes while streaming")
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+            chunks.clear()
+        finally:
+            resp.close()
+        return json.loads(raw)
 
     def get_assembly_definition(
         self,
@@ -271,7 +328,7 @@ class OnshapeClient:
             params["configuration"] = configuration
         if link_document_id and link_document_id != did:
             params["linkDocumentId"] = link_document_id
-        return self._request("GET", path, params=params, accept="application/json").json()
+        return self._request_json_bounded(path, params=params)
 
     def download_part_tessellated_faces(
         self,
@@ -300,7 +357,7 @@ class OnshapeClient:
             params["configuration"] = configuration
         if link_document_id and link_document_id != did:
             params["linkDocumentId"] = link_document_id
-        return self._request("GET", path, params=params, accept="application/json").json()
+        return self._request_json_bounded(path, params=params)
 
     def download_part_stl(
         self,
@@ -1281,7 +1338,9 @@ def inspect_onshape_assembly(
 _MESH_MEM_CACHE_LOCK = threading.Lock()
 _MESH_MEM_CACHE: OrderedDict[tuple[str, int, int], tuple[trimesh.Trimesh, int]] = OrderedDict()
 _MESH_MEM_CACHE_BYTES = 0
-_MESH_MEM_CACHE_MAX_BYTES = 512 * 1024 * 1024
+_MESH_MEM_CACHE_MAX_BYTES = (
+    int(os.environ.get("INTERFERENCE_CHECKER_MESH_CACHE_MB", "160")) * 1024 * 1024
+)
 
 
 def clear_mesh_cache() -> None:
@@ -1585,11 +1644,12 @@ def load_onshape_model(
                         chord_tolerance=config.onshape.stl_chord_tolerance,
                     )
                 bodies = _parse_tessellated_bodies(payload)
+                del payload
             except Exception:
                 return [], items
 
             for cpath, occ in items:
-                mesh = bodies.get(occ.part_id)
+                mesh = bodies.pop(occ.part_id, None)
                 if mesh is not None and len(mesh.faces) > 0:
                     buf = io.BytesIO()
                     mesh.export(buf, file_type="stl")
@@ -1598,9 +1658,11 @@ def load_onshape_model(
                     resolved.append((cpath, occ.instance_name, mesh))
                 else:
                     missing.append((cpath, occ))
+            bodies.clear()
             return resolved, missing
 
-        workers = min(5, max(1, len(by_studio)))
+        # Limit concurrent JSON studio parses to 3 to keep peak RAM bounded on small servers.
+        workers = min(3, max(1, len(by_studio)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
                 pool.submit(_fetch_studio, sk, items) for sk, items in by_studio.items()
@@ -1662,7 +1724,7 @@ def load_onshape_model(
         verts = (base_mesh.vertices.view(np.ndarray) @ tf[:3, :3].T) + tf[:3, 3]
         inst_mesh = trimesh.Trimesh(
             vertices=verts,
-            faces=base_mesh.faces.view(np.ndarray).copy(),
+            faces=base_mesh.faces.view(np.ndarray),
             process=False,
         )
         parts.append(
