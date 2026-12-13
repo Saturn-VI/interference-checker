@@ -556,3 +556,71 @@ def test_job_status_live_preview(tmp_path: Path) -> None:
         assert r2.get_json()["live"]["cells"] == "012301"
     finally:
         srv._JOBS.pop("livejob", None)
+
+
+def test_live_preview_shows_excluded_ranges_and_axis_meta(tmp_path: Path) -> None:
+    """Excluded cells appear as collisions in the live grid from the first poll, and `meta=1` returns
+    axis values/labels matching the final payload so the panel can draw in the final map's frame."""
+    import interference_checker.server as srv
+
+    app = create_app(cache_dir=str(tmp_path / "live_ex_cache"))
+    client = app.test_client()
+    grid = np.full((2, 3), -1, dtype=np.int8)
+    grid[1, 1] = 0
+    ex = np.zeros((2, 3), dtype=bool)
+    ex[:, 0] = True
+    meta = {"x_values": [0.0, 1.0], "theta_values": [-90.0, 0.0, 90.0], "axes": {"q1_label": "Elev"}}
+    srv._JOBS["exjob"] = srv.SweepJob(
+        job_id="exjob", status="sweeping", live_grid=grid, live_exclude=ex, live_meta=meta
+    )
+    try:
+        body = client.get("/api/jobs/exjob?live=1").get_json()
+        assert body["live"]["cells"] == "200" + "210"
+        assert "meta" not in body["live"]
+        assert client.get("/api/jobs/exjob?live=1&meta=1").get_json()["live"]["meta"] == meta
+    finally:
+        srv._JOBS.pop("exjob", None)
+
+    # End to end: the excluded rows/cols are already marked before any pose is swept.
+    asm, mvs = _sample_assembly_payload()
+    seen: list[str] = []
+    orig_sweep = CollisionEngine.sweep
+
+    def spy_sweep(self, *a, **kw):
+        job = next(j for j in srv._JOBS.values() if j.live_grid is kw.get("live_grid"))
+        seen.append(client.get(f"/api/jobs/{job.job_id}?live=1&meta=1").get_json()["live"])
+        return orig_sweep(self, *a, **kw)
+
+    with patch("interference_checker.server._make_onshape_client", return_value=_BatchedFakeOnshapeClient(asm, mvs)), \
+            patch.object(CollisionEngine, "sweep", spy_sweep):
+        r = client.post(
+            "/api/sweep",
+            json={
+                "documentId": "a1b2c3", "workspaceId": "d4e5f6", "elementId": "112233",
+                "joint1_mate": "m_slider", "joint2_mate": "m_rev",
+                "q1_min": 0.0, "q1_max": 10.0, "q1_steps": 6,
+                "q2_min": -180.0, "q2_max": 180.0, "q2_steps": 13,
+                "wrap_q2": True, "exclude_q1": "8..10", "exclude_q2": "150..-150", "fast": True,
+                "clearance_margin": 0.0,
+            },
+        )
+        job_id = r.get_json()["job_id"]
+        final = None
+        for _ in range(80):
+            final = client.get(f"/api/jobs/{job_id}").get_json()
+            if final["status"] in ("done", "error"):
+                break
+            time.sleep(0.05)
+    assert final is not None and final["status"] == "done", final
+    live = seen[0]
+    assert live["shape"] == [6, 13]
+    rows = [live["cells"][i * 13:(i + 1) * 13] for i in range(6)]
+    assert rows[4] == rows[5] == "2" * 13
+    for row in rows[:4]:
+        assert row[0] == row[1] == row[11] == row[12] == "2"
+        assert set(row[2:11]) == {"0"}
+    p = final["payload"]
+    assert live["meta"]["x_values"] == p["x_values"]
+    assert live["meta"]["theta_values"] == p["theta_values"]
+    for k in ("q1_label", "q2_label", "q1_unit", "q2_unit", "q1_wrap", "q2_wrap", "q1_excluded", "q2_excluded"):
+        assert live["meta"]["axes"][k] == p["axes"][k], k

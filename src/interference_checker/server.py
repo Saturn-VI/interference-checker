@@ -39,6 +39,7 @@ from .onshape import (
     parse_onshape_url,
 )
 from .outputs import (
+    _resolve_axis_meta,
     build_json_payload,
     build_visualizer_payload,
     render_html_viewer,
@@ -81,6 +82,10 @@ class SweepJob:
     mate_meta: dict[str, Any] | None = None
     # Live (nx, nt) int8 preview while sweeping: -1 pending, 0 safe, 1 collision, 2 margin.
     live_grid: np.ndarray | None = None
+    # (nx, nt) bool mask of user-excluded cells (shown as collisions in the preview immediately).
+    live_exclude: np.ndarray | None = None
+    # Axis values/labels so the panel can draw the preview in the final map's frame.
+    live_meta: dict[str, Any] | None = None
 
 
 def _gzip_response(body_gz: bytes, mimetype: str) -> Response:
@@ -886,6 +891,29 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                     ignore_parts=cfg.collision.ignore_parts,
                 )
 
+                q1_wrap = bool(body.wrap_q1 and kin.joint1.kind == "revolute")
+                q2_wrap = bool(body.wrap_q2 and kin.joint2.kind == "revolute")
+                ex_mask: np.ndarray | None = None
+                ex1 = ex2 = None
+                if body.exclude_q1 or body.exclude_q2:
+                    q1_user_arr = np.linspace(body.q1_min, body.q1_max, body.q1_steps)
+                    q2_user_arr = np.linspace(body.q2_min, body.q2_max, body.q2_steps)
+                    ex1 = np.asarray(_axis_excluded_mask(q1_user_arr, body.exclude_q1, wrap=q1_wrap), dtype=bool)
+                    ex2 = np.asarray(_axis_excluded_mask(q2_user_arr, body.exclude_q2, wrap=q2_wrap), dtype=bool)
+                    ex_mask = ex1[:, None] | ex2[None, :]
+                axis_meta = _resolve_axis_meta(cfg.units, kin)
+                job.live_meta = {
+                    "x_values": [round(si_to_joint(float(v), u1, kin.joint1.kind), 5) for v in q1_vals],
+                    "theta_values": [round(si_to_joint(float(v), u2, kin.joint2.kind), 5) for v in q2_vals],
+                    "axes": {
+                        **axis_meta,
+                        "q1_wrap": q1_wrap,
+                        "q2_wrap": q2_wrap,
+                        "q1_excluded": [[a, b] for a, b in body.exclude_q1],
+                        "q2_excluded": [[a, b] for a, b in body.exclude_q2],
+                    },
+                }
+                job.live_exclude = ex_mask
                 job.live_grid = np.full((len(q1_vals), len(q2_vals)), -1, dtype=np.int8)
                 job.status = "sweeping"
                 job.stage = f"Preparing {len(q1_vals)}×{len(q2_vals)} pose sweep..."
@@ -921,20 +949,15 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                     live_grid=job.live_grid,
                 )
                 job.live_grid = None
+                job.live_exclude = None
+                job.live_meta = None
 
                 job.stage = "Building 2D map & 3D visualizer..."
                 job.progress = 0.96
-                q1_wrap = bool(body.wrap_q1 and kin.joint1.kind == "revolute")
-                q2_wrap = bool(body.wrap_q2 and kin.joint2.kind == "revolute")
-                if body.exclude_q1 or body.exclude_q2:
-                    q1_user_arr = np.linspace(body.q1_min, body.q1_max, body.q1_steps)
-                    q2_user_arr = np.linspace(body.q2_min, body.q2_max, body.q2_steps)
-                    ex1 = _axis_excluded_mask(q1_user_arr, body.exclude_q1, wrap=q1_wrap)
-                    ex2 = _axis_excluded_mask(q2_user_arr, body.exclude_q2, wrap=q2_wrap)
+                if ex_mask is not None and ex1 is not None and ex2 is not None:
                     nx_r, nt_r = result.shape
                     p1 = ("Excluded range", kin.joint1.name)
                     p2 = ("Excluded range", kin.joint2.name)
-                    ex_mask = np.asarray(ex1, dtype=bool)[:, None] | np.asarray(ex2, dtype=bool)[None, :]
                     result.collision_grid[ex_mask] = True
                     result.margin_violation_grid[ex_mask] = False
                     if result.clearance_grid_m is not None:
@@ -1013,6 +1036,8 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                 job.status = "done"
             except Exception as exc:
                 job.live_grid = None
+                job.live_exclude = None
+                job.live_meta = None
                 job.status = "error"
                 job.error = str(exc)
                 job.stage = "Failed"
@@ -1048,10 +1073,14 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
         if live is not None and request.args.get("live") == "1":
             # One ASCII char per cell ('0' pending, '1' safe, '2' collision, '3' margin), row-major by q1.
             # Highly repetitive, so it gzips to a few KB even for 301x721 grids.
+            ex = job.live_exclude
+            shown = np.where(ex, np.int8(1), live) if ex is not None and ex.shape == live.shape else live
             resp["live"] = {
                 "shape": [int(live.shape[0]), int(live.shape[1])],
-                "cells": (live + 49).astype(np.uint8).tobytes().decode("ascii"),
+                "cells": (shown + 49).astype(np.uint8).tobytes().decode("ascii"),
             }
+            if request.args.get("meta") == "1" and job.live_meta is not None:
+                resp["live"]["meta"] = job.live_meta
             body = json.dumps(resp, separators=(",", ":")).encode("utf-8")
             if "gzip" in request.headers.get("Accept-Encoding", "").lower():
                 out = Response(gzip.compress(body, compresslevel=1), mimetype="application/json")
@@ -1297,6 +1326,12 @@ _PANEL_HTML = r"""<!DOCTYPE html>
     border-radius: 2px;
     padding: 1px 6px;
   }
+  /* Live sweep: map is drawn in place; controls below it stay inert until the result lands. */
+  #mapCard.map-live #mapCanvas { cursor: progress; }
+  #mapCard.map-live .row,
+  #mapCard.map-live #driveBtn,
+  #mapCard.map-live .export-row,
+  #mapCard.map-live #pathPanel { opacity: 0.45; pointer-events: none; }
   .meta-tag.ok {
     color: var(--os-ok);
     background: var(--os-ok-bg);
@@ -1828,8 +1863,6 @@ _PANEL_HTML = r"""<!DOCTYPE html>
     <div id="progWrap" class="hidden">
       <div class="prog-track"><div id="progBar" class="prog-bar"></div></div>
       <div id="progText" class="hint">Starting…</div>
-      <canvas id="livePreview" class="hidden" aria-label="Live sweep preview"
-        style="display:block;width:100%;height:150px;margin-top:6px;border:1px solid #d9dee3;border-radius:3px;image-rendering:pixelated;background:#eef0f3;"></canvas>
     </div>
   </section>
 
@@ -2378,8 +2411,6 @@ document.getElementById("runBtn").addEventListener("click", async () => {
   document.getElementById("progWrap").classList.remove("hidden");
   document.getElementById("progBar").style.width = "4%";
   document.getElementById("progText").textContent = "Submitting sweep…";
-  document.getElementById("livePreview").classList.add("hidden");
-  livePreviewImg = null;
 
   try {
     const r = await fetch("/api/sweep", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
@@ -2399,36 +2430,81 @@ document.getElementById("runBtn").addEventListener("click", async () => {
   }
 });
 
-let livePreviewImg = null;
+let LIVE = null;          // { x_values, theta_values, axes, units } while a sweep is running
+let liveImg = null;
 
-// Paint the in-progress sweep (1px per cell, same orientation & palette as the final map).
-function drawLivePreview(live) {
-  const cv = document.getElementById("livePreview");
-  if (!live || !live.cells) return;
-  const nx = live.shape[0], nt = live.shape[1], cells = live.cells;
-  if (cells.length !== nx * nt) return;
-  if (cv.width !== nt || cv.height !== nx || !livePreviewImg) {
-    cv.width = nt; cv.height = nx;
-    livePreviewImg = cv.getContext("2d").createImageData(nt, nx);
-  }
-  const pix = new Uint32Array(livePreviewImg.data.buffer);
+function packRGB(r, g, b) {
   const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
-  const pack = (r, g, b) => isLE
-    ? ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0
-    : ((r << 24) | (g << 16) | (b << 8) | 255) >>> 0;
-  // '0' pending, '1' safe, '2' collision, '3' margin
-  const pal = [pack(238, 240, 243), pack(45, 164, 78), pack(207, 34, 46), pack(212, 167, 44)];
+  return isLE ? ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0 : ((r << 24) | (g << 16) | (b << 8) | 255) >>> 0;
+}
+
+function setMapLive(on) {
+  document.getElementById("mapCard").classList.toggle("map-live", on);
+}
+
+// Paint the in-progress sweep straight into the final map canvas (same frame, axes & palette).
+function drawLiveMap(live, progress) {
+  if (!live || !live.cells) return;
+  if (live.meta) {
+    LIVE = { ...live.meta, units: { x: live.meta.axes.q1_unit, theta: live.meta.axes.q2_unit } };
+  }
+  if (!LIVE) return;
+  const nx = live.shape[0], nt = live.shape[1], cells = live.cells;
+  if (cells.length !== nx * nt || LIVE.x_values.length !== nx || LIVE.theta_values.length !== nt) return;
+
+  if (DATA || document.getElementById("mapCard").classList.contains("hidden")) {
+    // Switching from a previous result (or nothing) to the live view of this sweep.
+    DATA = null;
+    hoverCell = null;
+    pathStart = null; pathGoal = null; minimalWps = null;
+    if (typeof renderPathPanel === "function") renderPathPanel();
+    document.getElementById("mapCard").classList.remove("hidden");
+    const ax = LIVE.axes;
+    const q1Step = nx > 1 ? Math.abs(LIVE.x_values[1] - LIVE.x_values[0]) : 0;
+    const q2Step = nt > 1 ? Math.abs(LIVE.theta_values[1] - LIVE.theta_values[0]) : 0;
+    document.getElementById("axisIntervalLine").textContent =
+      `Y: ${ax.q1_label} (Δ=${fmtStep(q1Step)} ${ax.q1_unit}${ax.q1_wrap ? ", wrap" : ""}) · ` +
+      `X: ${ax.q2_label} (Δ=${fmtStep(q2Step)} ${ax.q2_unit}${ax.q2_wrap ? ", wrap" : ""})`;
+    document.getElementById("poseLine").textContent = "Sweep in progress — the map fills in as poses finish.";
+    setMapLive(true);
+  }
+  if (!heatmapOffscreen || heatmapOffscreen.width !== nt || heatmapOffscreen.height !== nx || !liveImg) {
+    heatmapOffscreen = document.createElement("canvas");
+    heatmapOffscreen.width = nt; heatmapOffscreen.height = nx;
+    liveImg = heatmapOffscreen.getContext("2d").createImageData(nt, nx);
+  }
+  const pix = new Uint32Array(liveImg.data.buffer);
+  // '0' pending, '1' safe, '2' collision (incl. excluded ranges), '3' margin
+  const pal = [packRGB(238, 240, 243), packRGB(45, 164, 78), packRGB(207, 34, 46), packRGB(212, 167, 44)];
+  let doneCells = 0;
   for (let ix = 0; ix < nx; ix++) {
     const src = ix * nt, dst = (nx - 1 - ix) * nt;
-    for (let it = 0; it < nt; it++) pix[dst + it] = pal[(cells.charCodeAt(src + it) - 48) & 3];
+    for (let it = 0; it < nt; it++) {
+      const v = (cells.charCodeAt(src + it) - 48) & 3;
+      if (v) doneCells++;
+      pix[dst + it] = pal[v];
+    }
   }
-  cv.getContext("2d").putImageData(livePreviewImg, 0, 0);
-  cv.classList.remove("hidden");
+  heatmapOffscreen.getContext("2d").putImageData(liveImg, 0, 0);
+  const stats = document.getElementById("mapStats");
+  stats.textContent = `Sweeping… ${Math.round(100 * (progress != null ? progress : doneCells / (nx * nt)))}%`;
+  stats.classList.remove("ok");
+  renderPanelMap();
+}
+
+function endLiveMap() {
+  liveImg = null;
+  if (LIVE) {
+    LIVE = null;
+    setMapLive(false);
+    document.getElementById("mapStats").classList.add("ok");
+    if (!DATA) document.getElementById("mapCard").classList.add("hidden");
+  }
 }
 
 async function pollJob(jobId) {
   try {
-    const r = await fetch(`/api/jobs/${jobId}?live=1`, { headers: authHeaders() });
+    const r = await fetch(`/api/jobs/${jobId}?live=1${LIVE ? "" : "&meta=1"}`, { headers: authHeaders() });
     const st = await r.json();
     if (r.status === 401) {
       document.getElementById("runBtn").disabled = false;
@@ -2438,10 +2514,12 @@ async function pollJob(jobId) {
     if (!r.ok) throw new Error(st.detail || "Polling failed");
     document.getElementById("progBar").style.width = `${Math.round(st.progress * 100)}%`;
     document.getElementById("progText").textContent = st.stage;
-    if (st.live) drawLivePreview(st.live);
+    // Job progress 0.45..0.95 spans precompute + pose sweep; excluded cells must not inflate it.
+    if (st.live) drawLiveMap(st.live, Math.min(1, Math.max(0, (st.progress - 0.45) / 0.50)));
 
     if (st.status === "done") {
-      document.getElementById("livePreview").classList.add("hidden");
+      LIVE = null; liveImg = null; setMapLive(false);
+      document.getElementById("mapStats").classList.add("ok");
       document.getElementById("runBtn").disabled = false;
       currentViewerUrl = st.viewer_url;
       document.getElementById("popoutBtn").disabled = false;
@@ -2450,7 +2528,7 @@ async function pollJob(jobId) {
     }
     if (st.status === "error") {
       document.getElementById("runBtn").disabled = false;
-      document.getElementById("livePreview").classList.add("hidden");
+      endLiveMap();
       showError(st.error || "Sweep failed");
       return;
     }
@@ -2836,9 +2914,10 @@ function cellCenter(ix, it) {
 }
 
 function renderPanelMap() {
-  if (!DATA || !heatmapOffscreen) return;
+  const V = DATA || LIVE;
+  if (!V || !heatmapOffscreen) return;
   syncMapCanvasResolution();
-  const nx = DATA.x_values.length, nt = DATA.theta_values.length;
+  const nx = V.x_values.length, nt = V.theta_values.length;
   const pr = mapPlotRect();
 
   // Draw crisp pixel-exact heatmap in device pixels (zero bilinear blur!)
@@ -2864,15 +2943,16 @@ function renderPanelMap() {
   mctx.fillStyle = "#57606a";
   mctx.font = "10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
   mctx.textAlign = "center";
-  const ax = DATA.axes || { q1_label: "q1", q2_label: "q2", q1_unit: DATA.units.x, q2_unit: DATA.units.theta };
-  const q2Step = nt > 1 ? Math.abs(DATA.theta_values[1] - DATA.theta_values[0]) : 0;
+  const ax = V.axes || { q1_label: "q1", q2_label: "q2", q1_unit: V.units.x, q2_unit: V.units.theta };
+  const q2Step = nt > 1 ? Math.abs(V.theta_values[1] - V.theta_values[0]) : 0;
   mctx.fillText(`${ax.q2_label} (${ax.q2_unit}, Δ=${fmtStep(q2Step)})`, pr.x + pr.w / 2, mapCssH - 6);
   mctx.textAlign = "left";
-  mctx.fillText(DATA.theta_values[0].toFixed(0), pr.x, mapCssH - 6);
+  mctx.fillText(V.theta_values[0].toFixed(0), pr.x, mapCssH - 6);
   mctx.textAlign = "right";
-  mctx.fillText(DATA.theta_values[nt - 1].toFixed(0), pr.x + pr.w, mapCssH - 6);
-  mctx.fillText(DATA.x_values[nx - 1].toFixed(0), pr.x - 5, pr.y + 9);
-  mctx.fillText(DATA.x_values[0].toFixed(0), pr.x - 5, pr.y + pr.h);
+  mctx.fillText(V.theta_values[nt - 1].toFixed(0), pr.x + pr.w, mapCssH - 6);
+  mctx.fillText(V.x_values[nx - 1].toFixed(0), pr.x - 5, pr.y + 9);
+  mctx.fillText(V.x_values[0].toFixed(0), pr.x - 5, pr.y + pr.h);
+  if (!DATA) return;  // live preview: no path / cursor overlays yet
 
   const { wx, wt } = wrapFlags();
   if (minimalWps && minimalWps.length > 1) {
@@ -2944,9 +3024,9 @@ function evToCell(e) {
 }
 
 if (typeof ResizeObserver !== "undefined") {
-  new ResizeObserver(() => { if (DATA) renderPanelMap(); }).observe(mapCanvas);
+  new ResizeObserver(() => { if (DATA || LIVE) renderPanelMap(); }).observe(mapCanvas);
 }
-window.addEventListener("resize", () => { if (DATA) renderPanelMap(); });
+window.addEventListener("resize", () => { if (DATA || LIVE) renderPanelMap(); });
 
 mapCanvas.addEventListener("mousemove", (e) => {
   hoverCell = evToCell(e);
