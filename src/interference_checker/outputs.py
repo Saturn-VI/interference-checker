@@ -941,6 +941,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button id="playPathBtn" disabled>Play path</button>
       <button id="clearPathBtn">Clear path</button>
       <button id="clearFilterBtn" style="display:none">Show all pairs</button>
+      <span style="margin-left:auto;display:inline-flex;gap:4px;align-items:center;">
+        <span class="hint" style="margin-right:2px;">Download:</span>
+        <button id="dlPngBtn">PNG</button>
+        <button id="dlCsvBtn">CSV</button>
+        <button id="dlJsonBtn">JSON</button>
+      </span>
     </div>
     <div class="canvas-wrap">
       <canvas id="mapCanvas" width="960" height="580"></canvas>
@@ -2371,6 +2377,143 @@ if (DATA.top_colliding_pairs.length === 0) {
     pairListEl.appendChild(div);
   }
 }
+
+function _downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+document.getElementById("dlPngBtn").addEventListener("click", () => {
+  if (heatmapDirty) rebuildHeatmapLayer();
+  const W = 1280, H = 800;
+  const pad = { left: 86, right: 32, top: 58, bottom: 76 };
+  const pw = W - pad.left - pad.right;
+  const ph = H - pad.top - pad.bottom;
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const g = c.getContext("2d");
+
+  g.fillStyle = "#ffffff";
+  g.fillRect(0, 0, W, H);
+  g.imageSmoothingEnabled = false;
+  g.drawImage(heatmapOffscreen, pad.left, pad.top, pw, ph);
+  g.strokeStyle = "#c4cbd2";
+  g.lineWidth = 1.5;
+  g.strokeRect(pad.left + 0.5, pad.top + 0.5, pw - 1, ph - 1);
+
+  let col = 0, marg = 0, safe = 0;
+  for (let ix = 0; ix < nx; ix++) {
+    for (let it = 0; it < nt; it++) {
+      if (isColliding(ix, it)) col++;
+      else if (isMarginViolated(ix, it)) marg++;
+      else safe++;
+    }
+  }
+  const tot = Math.max(1, nx * nt);
+  g.fillStyle = "#1f2328";
+  g.font = "600 18px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  g.textAlign = "left";
+  g.fillText(`2-DOF Configuration Space (${nx}×${nt})`, pad.left, 28);
+  g.fillStyle = "#57606a";
+  g.font = "13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  const margTxt = marg > 0 ? `  ·  Margin (<${liveMargin.toFixed(2)} ${DATA.units.clearance}): ${(100 * marg / tot).toFixed(1)}%` : "";
+  g.fillText(`Safe: ${(100 * safe / tot).toFixed(1)}%${margTxt}  ·  Colliding: ${(100 * col / tot).toFixed(1)}%`, pad.left, 47);
+
+  const legItems = [["#2da44e", "Safe"], ["#d4a72c", "Margin"], ["#cf222e", "Collision"]];
+  let lx = W - pad.right;
+  g.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  for (let i = legItems.length - 1; i >= 0; i--) {
+    const [colHex, lbl] = legItems[i];
+    lx -= g.measureText(lbl).width;
+    g.fillStyle = "#57606a"; g.textAlign = "left"; g.fillText(lbl, lx, 44);
+    lx -= 16; g.fillStyle = colHex; g.fillRect(lx, 34, 11, 11); lx -= 14;
+  }
+
+  g.fillStyle = "#57606a"; g.strokeStyle = "#c4cbd2"; g.lineWidth = 1;
+  g.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  g.textAlign = "center";
+  const xTicks = Math.min(9, nt);
+  for (let i = 0; i < xTicks; i++) {
+    const it = Math.round(i * (nt - 1) / Math.max(1, xTicks - 1));
+    const px = pad.left + (it + 0.5) * (pw / nt);
+    g.beginPath(); g.moveTo(px, pad.top + ph); g.lineTo(px, pad.top + ph + 6); g.stroke();
+    g.fillText(thetas[it].toFixed(0), px, pad.top + ph + 22);
+  }
+  g.fillStyle = "#1f2328";
+  g.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  g.fillText(`${AX.q2_label} (${AX.q2_unit})`, pad.left + pw / 2, H - 18);
+
+  g.fillStyle = "#57606a";
+  g.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  g.textAlign = "right";
+  const yTicks = Math.min(7, nx);
+  for (let i = 0; i < yTicks; i++) {
+    const ix = Math.round(i * (nx - 1) / Math.max(1, yTicks - 1));
+    const py = pad.top + (nx - 1 - ix + 0.5) * (ph / nx);
+    g.beginPath(); g.moveTo(pad.left - 6, py); g.lineTo(pad.left, py); g.stroke();
+    g.fillText(xs[ix].toFixed(1), pad.left - 10, py + 4);
+  }
+  g.save();
+  g.translate(22, pad.top + ph / 2);
+  g.rotate(-Math.PI / 2);
+  g.fillStyle = "#1f2328";
+  g.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  g.textAlign = "center";
+  g.fillText(`${AX.q1_label} (${AX.q1_unit})`, 0, 0);
+  g.restore();
+
+  if (minimalWaypoints && minimalWaypoints.length > 1) {
+    const ptXY = (w) => ({
+      x: pad.left + (w.it + 0.5) * (pw / nt),
+      y: pad.top + (nx - 1 - w.ix + 0.5) * (ph / nx),
+    });
+    g.strokeStyle = "#ffffff"; g.lineWidth = 6; g.lineJoin = "round";
+    g.beginPath();
+    minimalWaypoints.forEach((w, i) => { const p = ptXY(w); i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y); });
+    g.stroke();
+    g.strokeStyle = "#1659b5"; g.lineWidth = 3;
+    g.stroke();
+    minimalWaypoints.forEach((w, i) => {
+      const p = ptXY(w);
+      const isEnd = i === 0 || i === minimalWaypoints.length - 1;
+      g.fillStyle = i === 0 ? "#1659b5" : (i === minimalWaypoints.length - 1 ? "#1f2328" : "#ffffff");
+      g.strokeStyle = "#1659b5"; g.lineWidth = 2;
+      g.beginPath(); g.arc(p.x, p.y, isEnd ? 8 : 6.5, 0, Math.PI * 2); g.fill(); g.stroke();
+    });
+  }
+
+  c.toBlob((blob) => { if (blob) _downloadBlob(blob, "interference_map.png"); }, "image/png");
+});
+
+document.getElementById("dlCsvBtn").addEventListener("click", () => {
+  const rows = [`q1_${AX.q1_unit},q2_${AX.q2_unit},colliding,margin_violation,clearance_${DATA.units.clearance},colliding_pairs`];
+  for (let ix = 0; ix < nx; ix++) {
+    const q1 = xs[ix];
+    const clrRow = hasClearance ? DATA.clearance_grid[ix] : null;
+    const pairRow = DATA.colliding_pair_ids[ix];
+    for (let it = 0; it < nt; it++) {
+      const col = isColliding(ix, it) ? 1 : 0;
+      const marg = isMarginViolated(ix, it) ? 1 : 0;
+      const clr = (clrRow && clrRow[it] !== null && clrRow[it] !== undefined) ? clrRow[it] : "";
+      const pairs = pairRow[it].map(id => DATA.pair_labels[id]).join("; ").replace(/"/g, '""');
+      rows.push(`${q1},${thetas[it]},${col},${marg},${clr},"${pairs}"`);
+    }
+  }
+  _downloadBlob(new Blob([rows.join("\n") + "\n"], { type: "text/csv;charset=utf-8" }), "interference_map.csv");
+});
+
+document.getElementById("dlJsonBtn").addEventListener("click", () => {
+  _downloadBlob(
+    new Blob([JSON.stringify(DATA, null, 2)], { type: "application/json;charset=utf-8" }),
+    "interference_map.json"
+  );
+});
 
 showPose(lockedCell);
 render2D();

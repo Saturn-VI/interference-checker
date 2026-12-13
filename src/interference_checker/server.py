@@ -1268,6 +1268,7 @@ _PANEL_HTML = r"""<!DOCTYPE html>
 
   /* Progress bar */
   .prog-track {
+    position: relative;
     width: 100%;
     height: 3px;
     background: var(--os-divider);
@@ -1280,6 +1281,35 @@ _PANEL_HTML = r"""<!DOCTYPE html>
     width: 0%;
     background: var(--os-blue);
     transition: width 0.2s ease;
+  }
+  .prog-bar.indet {
+    position: absolute;
+    left: 0;
+    width: 38%;
+    animation: os-indet 1.15s ease-in-out infinite;
+  }
+  @keyframes os-indet {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(300%); }
+  }
+  .margin-block {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--os-divider);
+  }
+  .inline-field input[type="number"]:disabled {
+    background: var(--os-surface);
+    color: var(--os-text-muted);
+    cursor: not-allowed;
+  }
+  .export-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--os-divider);
   }
   .hint {
     font-size: 11px;
@@ -1409,6 +1439,11 @@ _PANEL_HTML = r"""<!DOCTYPE html>
       <h2 class="section-title">Joints &amp; Range</h2>
     </div>
 
+    <div id="inspectProgWrap" class="hidden" style="margin-bottom:10px;">
+      <div class="prog-track" style="margin:0 0 4px;"><div class="prog-bar indet"></div></div>
+      <div id="inspectProgText" class="hint">Loading assembly mates…</div>
+    </div>
+
     <div id="urlInputWrap" class="hidden" style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--os-divider);">
       <label class="fld">Assembly URL
         <input id="asmUrlInput" placeholder="https://cad.onshape.com/documents/.../w/.../e/..." />
@@ -1466,12 +1501,18 @@ _PANEL_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="inline-field">
-      <label for="marginInput">Clearance offset</label>
-      <div class="unit-wrap">
-        <input id="marginInput" type="number" min="0" step="0.05" value="0.25" />
-        <span class="hint">in</span>
+    <div class="margin-block">
+      <div class="inline-field" style="margin-top:0;padding-top:0;border-top:none;">
+        <label class="check-inline" style="color:var(--os-text);font-weight:500;font-size:12px;">
+          <input type="checkbox" id="marginToggle" />
+          <span>Clearance offset</span>
+        </label>
+        <div class="unit-wrap">
+          <input id="marginInput" type="number" min="0" step="0.05" value="0.25" disabled />
+          <span class="hint">in</span>
+        </div>
       </div>
+      <div id="marginModeHint" class="hint" style="margin-top:3px;">Off (0 in) — fastest binary collision scan</div>
     </div>
 
     <details class="options-box">
@@ -1546,6 +1587,14 @@ _PANEL_HTML = r"""<!DOCTYPE html>
     </div>
 
     <button id="driveBtn" style="width:100%;margin-top:6px;" class="hidden">Drive assembly to pose</button>
+    <div class="export-row">
+      <span class="hint">Download sweep</span>
+      <div class="row" style="gap:4px;">
+        <button type="button" id="dlPngBtn" class="btn-sm">PNG</button>
+        <button type="button" id="dlCsvBtn" class="btn-sm">CSV</button>
+        <button type="button" id="dlJsonBtn" class="btn-sm">JSON</button>
+      </div>
+    </div>
     <div id="pathSummary" class="hint" style="margin-top:8px;"></div>
     <div id="wpList" style="margin-top:4px;"></div>
   </section>
@@ -1831,8 +1880,27 @@ async function inspectAssembly() {
     document.getElementById("urlInputWrap").classList.remove("hidden");
     return;
   }
-  document.getElementById("j1Select").innerHTML = "<option>Loading mates…</option>";
-  document.getElementById("j2Select").innerHTML = "<option>Loading mates…</option>";
+  const j1Sel = document.getElementById("j1Select");
+  const j2Sel = document.getElementById("j2Select");
+  const p1Btn = document.getElementById("pickJ1Btn");
+  const p2Btn = document.getElementById("pickJ2Btn");
+  const runBtn = document.getElementById("runBtn");
+  const inspWrap = document.getElementById("inspectProgWrap");
+  const inspText = document.getElementById("inspectProgText");
+
+  j1Sel.innerHTML = "<option>Loading mates…</option>";
+  j2Sel.innerHTML = "<option>Loading mates…</option>";
+  j1Sel.disabled = true;
+  j2Sel.disabled = true;
+  p1Btn.disabled = true;
+  p2Btn.disabled = true;
+  runBtn.disabled = true;
+  inspText.textContent = "Reading assembly mates…";
+  inspWrap.classList.remove("hidden");
+  const slowTimer = setTimeout(() => {
+    inspText.textContent = "Fetching mate limits from assembly & subassemblies…";
+  }, 1800);
+
   try {
     const r = await fetch(`/api/inspect?${qs.toString()}`, { headers: authHeaders() });
     const data = await r.json();
@@ -1841,8 +1909,6 @@ async function inspectAssembly() {
 
     matesList = data.movable_mates || [];
     matesById.clear();
-    const j1Sel = document.getElementById("j1Select");
-    const j2Sel = document.getElementById("j2Select");
     j1Sel.innerHTML = "";
     j2Sel.innerHTML = "";
 
@@ -1865,9 +1931,16 @@ async function inspectAssembly() {
     }
     updateJointDefaults(1);
     updateJointDefaults(2);
-    document.getElementById("runBtn").disabled = data.movable_mates.length < 2;
+    runBtn.disabled = data.movable_mates.length < 2;
   } catch (e) {
     showError(e.message);
+  } finally {
+    clearTimeout(slowTimer);
+    inspWrap.classList.add("hidden");
+    j1Sel.disabled = false;
+    j2Sel.disabled = false;
+    p1Btn.disabled = false;
+    p2Btn.disabled = false;
   }
 }
 
@@ -1924,12 +1997,30 @@ document.getElementById("inv2").addEventListener("change", () => flipSlotBoundsO
 document.getElementById("pickJ1Btn").addEventListener("click", () => setPickMode(1));
 document.getElementById("pickJ2Btn").addEventListener("click", () => setPickMode(2));
 
+function syncMarginToggleUI() {
+  const on = document.getElementById("marginToggle").checked;
+  const inp = document.getElementById("marginInput");
+  const hint = document.getElementById("marginModeHint");
+  inp.disabled = !on;
+  if (on && !(parseFloat(inp.value) > 0)) {
+    inp.value = "0.25";
+  }
+  hint.textContent = on
+    ? "On — checks exact 3D clearance margin (slower)"
+    : "Off (0 in) — fastest binary collision scan";
+}
+document.getElementById("marginToggle").addEventListener("change", syncMarginToggleUI);
+syncMarginToggleUI();
+
 // ---------------- Sweep Execution & Polling ----------------
 document.getElementById("runBtn").addEventListener("click", async () => {
   showError(null);
   const j1 = matesById.get(document.getElementById("j1Select").value);
   const j2 = matesById.get(document.getElementById("j2Select").value);
   if (!j1 || !j2) { showError("Select both Joint 1 and Joint 2 mates."); return; }
+
+  const marginEnabled = document.getElementById("marginToggle").checked;
+  const marginVal = marginEnabled ? Math.max(0, parseFloat(document.getElementById("marginInput").value) || 0) : 0.0;
 
   const body = {
     ...contextBody(),
@@ -1949,7 +2040,7 @@ document.getElementById("runBtn").addEventListener("click", async () => {
     invert_q1: document.getElementById("inv1").checked,
     invert_q2: document.getElementById("inv2").checked,
     fast: document.getElementById("fastSelect").value === "true",
-    clearance_margin: Math.max(0, parseFloat(document.getElementById("marginInput").value) || 0),
+    clearance_margin: marginVal,
     check_link2_vs_static: document.getElementById("chkL2S").checked,
     check_link2_vs_link1: document.getElementById("chkL2L1").checked,
     check_link1_vs_static: document.getElementById("chkL1S").checked,
@@ -2401,6 +2492,165 @@ document.getElementById("driveBtn").addEventListener("click", async () => {
     btn.disabled = false;
   }
 });
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportSweepPng() {
+  if (!DATA || !heatmapOffscreen) return;
+  const W = 1200, H = 760;
+  const pad = { left: 84, right: 32, top: 58, bottom: 76 };
+  const pw = W - pad.left - pad.right;
+  const ph = H - pad.top - pad.bottom;
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const g = c.getContext("2d");
+
+  g.fillStyle = "#ffffff";
+  g.fillRect(0, 0, W, H);
+  g.imageSmoothingEnabled = false;
+  g.drawImage(heatmapOffscreen, pad.left, pad.top, pw, ph);
+  g.strokeStyle = "#c4cbd2";
+  g.lineWidth = 1.5;
+  g.strokeRect(pad.left + 0.5, pad.top + 0.5, pw - 1, ph - 1);
+
+  const nx = DATA.x_values.length, nt = DATA.theta_values.length;
+  const ax = DATA.axes || { q1_label: "q1", q2_label: "q2", q1_unit: DATA.units.x, q2_unit: DATA.units.theta };
+  const tot = Math.max(1, DATA.summary.total_poses);
+  const pctSafe = (100 * DATA.summary.safe_poses / tot).toFixed(1);
+  const pctCol = (100 * DATA.summary.colliding_poses / tot).toFixed(1);
+  const margTxt = DATA.summary.margin_violating_poses > 0
+    ? `  ·  Margin (<${DATA.summary.clearance_margin} ${DATA.units.clearance}): ${(100 * DATA.summary.margin_violating_poses / tot).toFixed(1)}%`
+    : "";
+
+  g.fillStyle = "#1f2328";
+  g.font = "600 18px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  g.textAlign = "left";
+  g.fillText(`2-DOF Configuration Space (${nx}×${nt})`, pad.left, 28);
+  g.fillStyle = "#57606a";
+  g.font = "13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  g.fillText(`Safe: ${pctSafe}%${margTxt}  ·  Colliding: ${pctCol}%`, pad.left, 47);
+
+  // Legend top-right
+  const legItems = [
+    ["#2da44e", "Safe"],
+    ["#d4a72c", "Margin"],
+    ["#cf222e", "Collision"],
+  ];
+  let lx = W - pad.right;
+  g.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  for (let i = legItems.length - 1; i >= 0; i--) {
+    const [col, lbl] = legItems[i];
+    const tw = g.measureText(lbl).width;
+    lx -= tw;
+    g.fillStyle = "#57606a";
+    g.textAlign = "left";
+    g.fillText(lbl, lx, 44);
+    lx -= 16;
+    g.fillStyle = col;
+    g.fillRect(lx, 34, 11, 11);
+    lx -= 14;
+  }
+
+  // Axis ticks & labels
+  g.fillStyle = "#57606a";
+  g.strokeStyle = "#c4cbd2";
+  g.lineWidth = 1;
+  g.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  g.textAlign = "center";
+  const xTicks = Math.min(9, nt);
+  for (let i = 0; i < xTicks; i++) {
+    const it = Math.round(i * (nt - 1) / Math.max(1, xTicks - 1));
+    const px = pad.left + (it + 0.5) * (pw / nt);
+    g.beginPath(); g.moveTo(px, pad.top + ph); g.lineTo(px, pad.top + ph + 6); g.stroke();
+    g.fillText(DATA.theta_values[it].toFixed(0), px, pad.top + ph + 22);
+  }
+  g.fillStyle = "#1f2328";
+  g.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  g.fillText(`${ax.q2_label} (${ax.q2_unit})`, pad.left + pw / 2, H - 18);
+
+  g.fillStyle = "#57606a";
+  g.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  g.textAlign = "right";
+  const yTicks = Math.min(7, nx);
+  for (let i = 0; i < yTicks; i++) {
+    const ix = Math.round(i * (nx - 1) / Math.max(1, yTicks - 1));
+    const py = pad.top + (nx - 1 - ix + 0.5) * (ph / nx);
+    g.beginPath(); g.moveTo(pad.left - 6, py); g.lineTo(pad.left, py); g.stroke();
+    g.fillText(DATA.x_values[ix].toFixed(1), pad.left - 10, py + 4);
+  }
+  g.save();
+  g.translate(22, pad.top + ph / 2);
+  g.rotate(-Math.PI / 2);
+  g.fillStyle = "#1f2328";
+  g.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  g.textAlign = "center";
+  g.fillText(`${ax.q1_label} (${ax.q1_unit})`, 0, 0);
+  g.restore();
+
+  // Overlay planned straight-line path if present
+  if (minimalWps && minimalWps.length > 1) {
+    const ptXY = (w) => ({
+      x: pad.left + (w.it + 0.5) * (pw / nt),
+      y: pad.top + (nx - 1 - w.ix + 0.5) * (ph / nx),
+    });
+    g.strokeStyle = "#ffffff"; g.lineWidth = 6; g.lineJoin = "round";
+    g.beginPath();
+    minimalWps.forEach((w, i) => { const p = ptXY(w); i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y); });
+    g.stroke();
+    g.strokeStyle = "#1659b5"; g.lineWidth = 3;
+    g.stroke();
+    minimalWps.forEach((w, i) => {
+      const p = ptXY(w);
+      const isEnd = i === 0 || i === minimalWps.length - 1;
+      g.fillStyle = i === 0 ? "#1659b5" : (i === minimalWps.length - 1 ? "#1f2328" : "#ffffff");
+      g.strokeStyle = "#1659b5"; g.lineWidth = 2;
+      g.beginPath(); g.arc(p.x, p.y, isEnd ? 8 : 6.5, 0, Math.PI * 2); g.fill(); g.stroke();
+    });
+  }
+
+  c.toBlob((blob) => { if (blob) downloadBlob(blob, "interference_map.png"); }, "image/png");
+}
+
+function exportSweepCsv() {
+  if (!DATA) return;
+  const ax = DATA.axes || { q1_unit: DATA.units.x, q2_unit: DATA.units.theta };
+  const nx = DATA.x_values.length, nt = DATA.theta_values.length;
+  const rows = [`q1_${ax.q1_unit},q2_${ax.q2_unit},colliding,margin_violation,clearance_${DATA.units.clearance},colliding_pairs`];
+  for (let ix = 0; ix < nx; ix++) {
+    const q1 = DATA.x_values[ix];
+    const colRow = DATA.collision_grid[ix];
+    const margRow = DATA.margin_violation_grid[ix];
+    const clrRow = DATA.clearance_grid ? DATA.clearance_grid[ix] : null;
+    const pairRow = DATA.colliding_pair_ids[ix];
+    for (let it = 0; it < nt; it++) {
+      const clr = (clrRow && clrRow[it] !== null && clrRow[it] !== undefined) ? clrRow[it] : "";
+      const pairs = pairRow[it].map(id => DATA.pair_labels[id]).join("; ").replace(/"/g, '""');
+      rows.push(`${q1},${DATA.theta_values[it]},${colRow[it]},${margRow[it]},${clr},"${pairs}"`);
+    }
+  }
+  downloadBlob(new Blob([rows.join("\n") + "\n"], { type: "text/csv;charset=utf-8" }), "interference_map.csv");
+}
+
+function exportSweepJson() {
+  if (!DATA) return;
+  downloadBlob(
+    new Blob([JSON.stringify(DATA, null, 2)], { type: "application/json;charset=utf-8" }),
+    "interference_map.json"
+  );
+}
+
+document.getElementById("dlPngBtn").addEventListener("click", exportSweepPng);
+document.getElementById("dlCsvBtn").addEventListener("click", exportSweepCsv);
+document.getElementById("dlJsonBtn").addEventListener("click", exportSweepJson);
 
 initOnshapeClientMessaging();
 initAuth();
