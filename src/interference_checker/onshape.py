@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -13,6 +14,7 @@ import hashlib
 import io
 import os
 import re
+import threading
 import time
 
 import numpy as np
@@ -1276,52 +1278,142 @@ def inspect_onshape_assembly(
     )
 
 
+_MESH_MEM_CACHE_LOCK = threading.Lock()
+_MESH_MEM_CACHE: OrderedDict[tuple[str, int, int], tuple[trimesh.Trimesh, int]] = OrderedDict()
+_MESH_MEM_CACHE_BYTES = 0
+_MESH_MEM_CACHE_MAX_BYTES = 512 * 1024 * 1024
+
+
+def clear_mesh_cache() -> None:
+    """Clear the in-memory decoded Onshape STL mesh cache."""
+    global _MESH_MEM_CACHE_BYTES
+    with _MESH_MEM_CACHE_LOCK:
+        _MESH_MEM_CACHE.clear()
+        _MESH_MEM_CACHE_BYTES = 0
+
+
+def _mesh_nbytes(mesh: trimesh.Trimesh) -> int:
+    return int(mesh.vertices.nbytes + mesh.faces.nbytes)
+
+
+def _mem_cache_get(cpath: Path) -> trimesh.Trimesh | None:
+    try:
+        st = cpath.stat()
+    except OSError:
+        return None
+    key = (str(cpath.resolve()), st.st_mtime_ns, st.st_size)
+    with _MESH_MEM_CACHE_LOCK:
+        item = _MESH_MEM_CACHE.get(key)
+        if item is None:
+            return None
+        _MESH_MEM_CACHE.move_to_end(key)
+        return item[0]
+
+
+def _mem_cache_put(cpath: Path, mesh: trimesh.Trimesh) -> None:
+    global _MESH_MEM_CACHE_BYTES
+    try:
+        st = cpath.stat()
+    except OSError:
+        return
+    key = (str(cpath.resolve()), st.st_mtime_ns, st.st_size)
+    nbytes = max(1, _mesh_nbytes(mesh))
+    if nbytes > _MESH_MEM_CACHE_MAX_BYTES:
+        return
+    with _MESH_MEM_CACHE_LOCK:
+        old = _MESH_MEM_CACHE.pop(key, None)
+        if old is not None:
+            _MESH_MEM_CACHE_BYTES -= old[1]
+        _MESH_MEM_CACHE[key] = (mesh, nbytes)
+        _MESH_MEM_CACHE_BYTES += nbytes
+        while _MESH_MEM_CACHE_BYTES > _MESH_MEM_CACHE_MAX_BYTES and len(_MESH_MEM_CACHE) > 1:
+            _, (_, evicted_bytes) = _MESH_MEM_CACHE.popitem(last=False)
+            _MESH_MEM_CACHE_BYTES -= evicted_bytes
+
+
+def _load_stl_file(cpath: Path) -> trimesh.Trimesh:
+    loaded = trimesh.load(cpath, file_type="stl")
+    if isinstance(loaded, trimesh.Scene):
+        geoms = [g for g in loaded.geometry.values() if isinstance(g, trimesh.Trimesh)]
+        return trimesh.util.concatenate(geoms) if geoms else trimesh.Trimesh()
+    return loaded
+
+
+def _parse_point_array(raw_pts: Any) -> np.ndarray | None:
+    if not raw_pts:
+        return None
+    first = raw_pts[0]
+    if isinstance(first, dict):
+        get_xyz = itemgetter("x", "y", "z")
+        return np.array(list(map(get_xyz, raw_pts)), dtype=np.float64)
+    if isinstance(first, (list, tuple)):
+        return np.asarray(raw_pts, dtype=np.float64)
+    return np.asarray(raw_pts, dtype=np.float64).reshape(-1, 3)
+
+
 def _tessellated_body_to_trimesh(
     body: dict[str, Any],
     fallback_points: list[Any] | None = None,
 ) -> trimesh.Trimesh:
     """Convert an Onshape tessellatedfaces body JSON object into a `trimesh.Trimesh` (meters)."""
-    raw_pts = body.get("facetPoints") or fallback_points or []
-    indexed_verts: list[tuple[float, float, float]] = []
-    if raw_pts:
-        if isinstance(raw_pts[0], dict):
-            indexed_verts = [
-                (float(p["x"]), float(p["y"]), float(p["z"])) for p in raw_pts
-            ]
-        elif isinstance(raw_pts[0], (list, tuple)):
-            indexed_verts = [
-                (float(p[0]), float(p[1]), float(p[2])) for p in raw_pts
-            ]
-        else:
-            # Flat [x0, y0, z0, x1, y1, z1, ...]
-            arr = np.asarray(raw_pts, dtype=np.float64).reshape(-1, 3)
-            indexed_verts = [tuple(row) for row in arr]
+    raw_pts = body.get("facetPoints") or fallback_points
+    pts_arr = _parse_point_array(raw_pts)
 
+    faces_data = body.get("faces", ())
+    facets = [facet for face in faces_data for facet in face.get("facets", ())]
+    if not facets:
+        return trimesh.Trimesh()
+
+    # Fast vectorized paths for homogeneous Onshape facet payloads.
+    f0 = facets[0]
+    if "vertices" in f0 and f0["vertices"]:
+        try:
+            v0 = f0["vertices"][0]
+            if isinstance(v0, dict):
+                get_xyz = itemgetter("x", "y", "z")
+                verts_flat = [get_xyz(v) for facet in facets for v in facet["vertices"]]
+            else:
+                verts_flat = [(v[0], v[1], v[2]) for facet in facets for v in facet["vertices"]]
+            if len(verts_flat) == 3 * len(facets):
+                v_arr = np.asarray(verts_flat, dtype=np.float64)
+                f_arr = np.arange(len(v_arr), dtype=np.int64).reshape(-1, 3)
+                return trimesh.Trimesh(vertices=v_arr, faces=f_arr, process=True)
+        except (KeyError, IndexError, TypeError):
+            pass
+    elif "indices" in f0 and f0["indices"] and pts_arr is not None:
+        try:
+            f_arr = np.asarray([facet["indices"] for facet in facets], dtype=np.int64)
+            if f_arr.ndim == 2 and f_arr.shape[1] == 3:
+                return trimesh.Trimesh(vertices=pts_arr, faces=f_arr, process=True)
+        except (KeyError, ValueError, TypeError):
+            pass
+
+    # Fallback for mixed or non-triangle facets.
     tri_verts: list[tuple[float, float, float]] = []
     tri_indices: list[tuple[int, int, int]] = []
-
-    for face in body.get("faces", []):
-        for facet in face.get("facets", []):
-            verts = facet.get("vertices")
-            if verts and len(verts) == 3:
-                for v in verts:
-                    if isinstance(v, dict):
-                        tri_verts.append((float(v["x"]), float(v["y"]), float(v["z"])))
-                    else:
-                        tri_verts.append((float(v[0]), float(v[1]), float(v[2])))
-            else:
-                idxs = facet.get("indices")
-                if idxs and len(idxs) == 3 and indexed_verts:
-                    tri_indices.append((int(idxs[0]), int(idxs[1]), int(idxs[2])))
+    for facet in facets:
+        verts = facet.get("vertices")
+        if verts and len(verts) == 3:
+            for v in verts:
+                if isinstance(v, dict):
+                    tri_verts.append((float(v["x"]), float(v["y"]), float(v["z"])))
+                else:
+                    tri_verts.append((float(v[0]), float(v[1]), float(v[2])))
+        else:
+            idxs = facet.get("indices")
+            if idxs and len(idxs) == 3 and pts_arr is not None:
+                tri_indices.append((int(idxs[0]), int(idxs[1]), int(idxs[2])))
 
     if tri_verts:
         v_arr = np.asarray(tri_verts, dtype=np.float64)
         f_arr = np.arange(len(v_arr), dtype=np.int64).reshape(-1, 3)
         return trimesh.Trimesh(vertices=v_arr, faces=f_arr, process=True)
-    if tri_indices and indexed_verts:
-        v_arr = np.asarray(indexed_verts, dtype=np.float64)
-        f_arr = np.asarray(tri_indices, dtype=np.int64)
-        return trimesh.Trimesh(vertices=v_arr, faces=f_arr, process=True)
+    if tri_indices and pts_arr is not None:
+        return trimesh.Trimesh(
+            vertices=pts_arr,
+            faces=np.asarray(tri_indices, dtype=np.int64),
+            process=True,
+        )
     return trimesh.Trimesh()
 
 
@@ -1389,6 +1481,7 @@ def load_onshape_model(
 
     # Deduplicate part downloads across repeated occurrences.
     mesh_cache: dict[Path, trimesh.Trimesh] = {}
+    occ_cpaths: list[tuple[LeafOccurrence, Path]] = []
     unique_jobs: dict[Path, LeafOccurrence] = {}
     for occ in active_occurrences:
         cpath = _stl_cache_path(
@@ -1397,29 +1490,52 @@ def load_onshape_model(
             config.onshape.stl_angle_tolerance,
             config.onshape.stl_chord_tolerance,
         )
+        occ_cpaths.append((occ, cpath))
         if cpath not in unique_jobs:
             unique_jobs[cpath] = occ
 
     total_unique = len(unique_jobs)
     done_count = 0
 
-    # 1) Load any parts already present in the disk cache (0 API calls).
+    # 1) Hit in-memory decoded mesh cache first, then load disk-cached STLs in parallel.
+    disk_jobs: dict[Path, LeafOccurrence] = {}
     uncached_jobs: dict[Path, LeafOccurrence] = {}
     for cpath, occ in unique_jobs.items():
-        if cpath.is_file():
-            raw = cpath.read_bytes()
-            loaded = trimesh.load(io.BytesIO(raw), file_type="stl")
-            if isinstance(loaded, trimesh.Scene):
-                geoms = [g for g in loaded.geometry.values() if isinstance(g, trimesh.Trimesh)]
-                mesh = trimesh.util.concatenate(geoms) if geoms else trimesh.Trimesh()
-            else:
-                mesh = loaded
-            mesh_cache[cpath] = mesh
+        mem_mesh = _mem_cache_get(cpath)
+        if mem_mesh is not None:
+            mesh_cache[cpath] = mem_mesh
             done_count += 1
             if progress_callback is not None:
                 progress_callback(done_count, total_unique, occ.instance_name)
+        elif cpath.is_file():
+            disk_jobs[cpath] = occ
         else:
             uncached_jobs[cpath] = occ
+
+    if disk_jobs:
+        if len(disk_jobs) >= 8:
+            disk_workers = min(8, os.cpu_count() or 4, len(disk_jobs))
+            with ThreadPoolExecutor(max_workers=disk_workers) as pool:
+                fut_map = {
+                    pool.submit(_load_stl_file, cp): (cp, oc)
+                    for cp, oc in disk_jobs.items()
+                }
+                for fut in as_completed(fut_map):
+                    cp, oc = fut_map[fut]
+                    mesh = fut.result()
+                    _mem_cache_put(cp, mesh)
+                    mesh_cache[cp] = mesh
+                    done_count += 1
+                    if progress_callback is not None:
+                        progress_callback(done_count, total_unique, oc.instance_name)
+        else:
+            for cp, oc in disk_jobs.items():
+                mesh = _load_stl_file(cp)
+                _mem_cache_put(cp, mesh)
+                mesh_cache[cp] = mesh
+                done_count += 1
+                if progress_callback is not None:
+                    progress_callback(done_count, total_unique, oc.instance_name)
 
     # 2) Batch-fetch uncached parts grouped by Part Studio via /tessellatedfaces
     #    (1 API call per Part Studio, no 307 redirects — ~5x-100x fewer API calls than per-part STL).
@@ -1478,6 +1594,7 @@ def load_onshape_model(
                     buf = io.BytesIO()
                     mesh.export(buf, file_type="stl")
                     cpath.write_bytes(buf.getvalue())
+                    _mem_cache_put(cpath, mesh)
                     resolved.append((cpath, occ.instance_name, mesh))
                 else:
                     missing.append((cpath, occ))
@@ -1521,6 +1638,7 @@ def load_onshape_model(
                 mesh = trimesh.util.concatenate(geoms) if geoms else trimesh.Trimesh()
             else:
                 mesh = loaded
+            _mem_cache_put(cpath, mesh)
             return cpath, occ.instance_name, mesh
 
         workers = min(5, max(1, len(fallback_stl_jobs)))
@@ -1536,18 +1654,17 @@ def load_onshape_model(
                     progress_callback(done_count, total_unique, inst_name)
 
     parts: list[PartMesh] = []
-    for occ in active_occurrences:
-        cpath = _stl_cache_path(
-            cache_dir,
-            occ,
-            config.onshape.stl_angle_tolerance,
-            config.onshape.stl_chord_tolerance,
-        )
+    for occ, cpath in occ_cpaths:
         base_mesh = mesh_cache[cpath]
         if len(base_mesh.faces) == 0:
             continue
-        inst_mesh = base_mesh.copy()
-        inst_mesh.apply_transform(occ.transform)
+        tf = occ.transform
+        verts = (base_mesh.vertices.view(np.ndarray) @ tf[:3, :3].T) + tf[:3, 3]
+        inst_mesh = trimesh.Trimesh(
+            vertices=verts,
+            faces=base_mesh.faces.view(np.ndarray).copy(),
+            process=False,
+        )
         parts.append(
             PartMesh(
                 name=occ.full_name,
@@ -1559,6 +1676,8 @@ def load_onshape_model(
                     "did": occ.did,
                     "eid": occ.eid,
                 },
+                base_mesh=base_mesh,
+                base_transform=tf,
             )
         )
 

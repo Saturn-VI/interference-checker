@@ -36,18 +36,16 @@ def _compute_safe_theta_intervals(
 ) -> list[dict[str, Any]]:
     """For each elevator height x, compute contiguous safe theta intervals."""
     rows: list[dict[str, Any]] = []
+    if len(theta_vals) == 0:
+        return [{"x": float(x), "safe_theta_intervals": []} for x in x_vals]
+    padded = np.zeros((len(x_vals), len(theta_vals) + 2), dtype=bool)
+    padded[:, 1:-1] = ~unsafe_grid
+    theta_list = [float(t) for t in theta_vals]
     for ix, x in enumerate(x_vals):
-        safe_mask = ~unsafe_grid[ix]
-        intervals: list[list[float]] = []
-        start_idx: int | None = None
-        for it, is_safe in enumerate(safe_mask):
-            if is_safe and start_idx is None:
-                start_idx = it
-            elif not is_safe and start_idx is not None:
-                intervals.append([float(theta_vals[start_idx]), float(theta_vals[it - 1])])
-                start_idx = None
-        if start_idx is not None:
-            intervals.append([float(theta_vals[start_idx]), float(theta_vals[-1])])
+        rp = padded[ix]
+        starts = np.flatnonzero((~rp[:-1]) & rp[1:])
+        ends = np.flatnonzero(rp[:-1] & (~rp[1:])) - 1
+        intervals = [[theta_list[s], theta_list[e]] for s, e in zip(starts.tolist(), ends.tolist())]
         rows.append({"x": float(x), "safe_theta_intervals": intervals})
     return rows
 
@@ -121,10 +119,21 @@ def _cluster_decimate(
     if len(faces) == 0 or len(verts) == 0:
         return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
     q = np.floor(verts / voxel).astype(np.int64)
-    uniq, inv = np.unique(q, axis=0, return_inverse=True)
-    counts = np.bincount(inv)
-    new_v = np.zeros((len(uniq), 3), dtype=np.float64)
-    np.add.at(new_v, inv, verts)
+    qs = q - q.min(axis=0)
+    qmax = qs.max(axis=0)
+    if int(qmax[0]) <= 0x1FFFFF and int(qmax[1]) <= 0x1FFFFF and int(qmax[2]) <= 0x1FFFFF:
+        keys = (qs[:, 0] << 42) | (qs[:, 1] << 21) | qs[:, 2]
+        _, inv = np.unique(keys, return_inverse=True)
+        n_uniq = int(inv.max()) + 1
+    else:
+        uniq, inv = np.unique(q, axis=0, return_inverse=True)
+        n_uniq = len(uniq)
+
+    counts = np.bincount(inv, minlength=n_uniq)
+    new_v = np.empty((n_uniq, 3), dtype=np.float64)
+    new_v[:, 0] = np.bincount(inv, weights=verts[:, 0], minlength=n_uniq)
+    new_v[:, 1] = np.bincount(inv, weights=verts[:, 1], minlength=n_uniq)
+    new_v[:, 2] = np.bincount(inv, weights=verts[:, 2], minlength=n_uniq)
     new_v /= counts[:, None]
 
     nf = inv[faces]
@@ -133,7 +142,15 @@ def _cluster_decimate(
     if len(nf) == 0:
         return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
     s = np.sort(nf, axis=1)
-    _, uidx = np.unique(s, axis=0, return_index=True)
+    if n_uniq <= 0x1FFFFF:
+        fkeys = (
+            (s[:, 0].astype(np.int64) << 42)
+            | (s[:, 1].astype(np.int64) << 21)
+            | s[:, 2].astype(np.int64)
+        )
+        _, uidx = np.unique(fkeys, return_index=True)
+    else:
+        _, uidx = np.unique(s, axis=0, return_index=True)
     nf = nf[uidx]
     return new_v.astype(np.float32), nf.astype(np.int32)
 
@@ -295,6 +312,24 @@ def write_csv(
     conv = _convert_result_to_user_units(result, units, kinematics)
     xs, thetas, clearance, meta = conv["xs"], conv["thetas"], conv["clearance"], conv["meta"]
 
+    x_strs = [f"{float(v):.5f}" for v in xs]
+    th_strs = [f"{float(v):.5f}" for v in thetas]
+    col_rows = result.collision_grid.astype(int).tolist()
+    mviol_rows = result.margin_violation_grid.astype(int).tolist()
+    has_clr = clearance is not None
+    clr_nan_rows = np.isnan(clearance).tolist() if has_clr else None
+    clr_val_rows = clearance.tolist() if has_clr else None
+    closest_grid = result.closest_pair_grid
+    pair_label_cache: dict[tuple[str, str], str] = {}
+
+    def _fmt_pair(pair: tuple[str, str]) -> str:
+        s = pair_label_cache.get(pair)
+        if s is None:
+            s = f"{pair[0]} <-> {pair[1]}"
+            pair_label_cache[pair] = s
+        return s
+
+    nt = len(thetas)
     with out.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(
@@ -308,34 +343,38 @@ def write_csv(
                 "closest_pair",
             ]
         )
-        for ix, x_val in enumerate(xs):
-            for it, th_val in enumerate(thetas):
-                col = bool(result.collision_grid[ix, it])
-                mviol = bool(result.margin_violation_grid[ix, it])
+        for ix, x_s in enumerate(x_strs):
+            c_row = col_rows[ix]
+            mv_row = mviol_rows[ix]
+            p_row = result.colliding_pairs_grid[ix]
+            cp_row = closest_grid[ix] if closest_grid is not None else None
+            cn_row = clr_nan_rows[ix] if clr_nan_rows is not None else None
+            cv_row = clr_val_rows[ix] if clr_val_rows is not None else None
+            rows_buf = []
+            for it in range(nt):
                 clr_str = ""
-                if clearance is not None and not math.isnan(float(clearance[ix, it])):
-                    clr_str = f"{float(clearance[ix, it]):.5f}"
-                pairs_str = "; ".join(
-                    f"{a} <-> {b}" for a, b in result.colliding_pairs_grid[ix][it]
+                if cv_row is not None and not cn_row[it]:  # type: ignore[index]
+                    clr_str = f"{cv_row[it]:.5f}"
+                plist = p_row[it]
+                pairs_str = (
+                    "; ".join(_fmt_pair(p) for p in plist)
+                    if plist
+                    else ""
                 )
-                closest_str = ""
-                if (
-                    result.closest_pair_grid is not None
-                    and result.closest_pair_grid[ix][it] is not None
-                ):
-                    ca, cb = result.closest_pair_grid[ix][it]  # type: ignore[misc]
-                    closest_str = f"{ca} <-> {cb}"
-                writer.writerow(
-                    [
-                        f"{x_val:.5f}",
-                        f"{th_val:.5f}",
-                        int(col),
-                        int(mviol),
+                cpair = cp_row[it] if cp_row is not None else None
+                closest_str = _fmt_pair(cpair) if cpair is not None else ""
+                rows_buf.append(
+                    (
+                        x_s,
+                        th_strs[it],
+                        c_row[it],
+                        mv_row[it],
                         clr_str,
                         pairs_str,
                         closest_str,
-                    ]
+                    )
                 )
+            writer.writerows(rows_buf)
     return out
 
 
@@ -358,40 +397,42 @@ def build_json_payload(
 
     clearance_list: list[list[float | None]] | None = None
     if clearance is not None:
-        clearance_list = [
-            [None if math.isnan(float(v)) else round(float(v), 5) for v in row]
-            for row in clearance
-        ]
+        rounded = np.round(clearance, 5)
+        nan_mask = np.isnan(rounded)
+        if not nan_mask.any():
+            clearance_list = rounded.tolist()
+        else:
+            obj = rounded.astype(object)
+            obj[nan_mask] = None
+            clearance_list = obj.tolist()
 
-    pair_to_id: dict[str, int] = {}
+    pair_to_id: dict[tuple[str, str], int] = {}
     pair_labels: list[str] = []
 
     def _intern(pair: tuple[str, str]) -> int:
-        label = f"{pair[0]} <-> {pair[1]}"
-        idx = pair_to_id.get(label)
+        idx = pair_to_id.get(pair)
         if idx is None:
             idx = len(pair_labels)
-            pair_to_id[label] = idx
-            pair_labels.append(label)
+            pair_to_id[pair] = idx
+            pair_labels.append(f"{pair[0]} <-> {pair[1]}")
         return idx
 
+    nt = len(thetas)
     colliding_pair_ids: list[list[list[int]]] = [
         [
-            [_intern(p) for p in result.colliding_pairs_grid[ix][it]]
-            for it in range(len(thetas))
+            [_intern(p) for p in row_p[it]]
+            for it in range(nt)
         ]
-        for ix in range(len(xs))
+        for row_p in result.colliding_pairs_grid
     ]
     closest_pair_ids: list[list[int | None]] | None = None
     if result.closest_pair_grid is not None:
         closest_pair_ids = [
             [
-                _intern(result.closest_pair_grid[ix][it])
-                if result.closest_pair_grid[ix][it] is not None
-                else None
-                for it in range(len(thetas))
+                _intern(cp) if cp is not None else None
+                for cp in row_cp
             ]
-            for ix in range(len(xs))
+            for row_cp in result.closest_pair_grid
         ]
 
     top_pairs = [
@@ -507,11 +548,10 @@ def write_png(
         cbar = fig.colorbar(mesh, ax=ax, pad=0.02)
         cbar.set_label(f"Minimum Clearance ({units.clearance})", fontsize=10)
 
+        ones_grid = None
         if np.any(result.margin_violation_grid):
-            m_overlay = np.ma.masked_where(
-                ~result.margin_violation_grid,
-                np.ones_like(xs[:, None] + thetas[None, :]),
-            )
+            ones_grid = np.ones(result.shape, dtype=np.uint8)
+            m_overlay = np.ma.masked_where(~result.margin_violation_grid, ones_grid)
             ax.pcolormesh(
                 th_edges,
                 x_edges,
@@ -527,10 +567,9 @@ def write_png(
             )
 
         if np.any(result.collision_grid):
-            c_overlay = np.ma.masked_where(
-                ~result.collision_grid,
-                np.ones_like(xs[:, None] + thetas[None, :]),
-            )
+            if ones_grid is None:
+                ones_grid = np.ones(result.shape, dtype=np.uint8)
+            c_overlay = np.ma.masked_where(~result.collision_grid, ones_grid)
             ax.pcolormesh(
                 th_edges,
                 x_edges,
@@ -890,10 +929,31 @@ let animPose = null; // { xVal, thVal, ix, it }
 let animRaf = null;
 let lastAnimTs = 0;
 
-// Offscreen cached heatmap layer so hover/animation redraws at 60 FPS even on 151x361 grids
+// Offscreen cached heatmap layer (1px-per-cell ImageData) so hover/margin slider/animation run at 60 FPS
 let heatmapOffscreen = document.createElement("canvas");
-heatmapOffscreen.width = plotW;
-heatmapOffscreen.height = plotH;
+heatmapOffscreen.width = Math.max(1, nt);
+heatmapOffscreen.height = Math.max(1, nx);
+const heatmapOctx = heatmapOffscreen.getContext("2d");
+const heatmapImgData = heatmapOctx.createImageData(Math.max(1, nt), Math.max(1, nx));
+const heatmapPixels = new Uint32Array(heatmapImgData.data.buffer);
+const _isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+function _packRGBA(r, g, b) {
+  return _isLE
+    ? ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0
+    : ((r << 24) | (g << 16) | (b << 8) | 255) >>> 0;
+}
+const _COL_RGBA = _packRGBA(220, 38, 38);
+const _MARG_RGBA = _packRGBA(245, 158, 11);
+const _SAFE_RGBA = _packRGBA(16, 185, 129);
+const _CLR_LUT = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  const t = i / 255;
+  _CLR_LUT[i] = _packRGBA(
+    Math.round(16 + t * 118),
+    Math.round(115 + t * 124),
+    Math.round(135 - t * 45)
+  );
+}
 let heatmapDirty = true;
 
 let maxClearance = 1e-3;
@@ -948,47 +1008,38 @@ function isUnsafe(ix, it) {
   return isColliding(ix, it) || isMarginViolated(ix, it);
 }
 
-function clearanceColor(val) {
-  const t = Math.max(0, Math.min(1, (val - liveMargin) / Math.max(maxClearance - liveMargin, 1e-6)));
-  const r = Math.round(16 + t * 118);
-  const g = Math.round(115 + t * 124);
-  const b = Math.round(135 - t * 45);
-  return `rgb(${r},${g},${b})`;
-}
-
 function rebuildHeatmapLayer() {
-  const octx = heatmapOffscreen.getContext("2d");
-  const cw = plotW / nt;
-  const ch = plotH / nx;
-  for (let ix = 0; ix < nx; ix++) {
-    const y = (nx - 1 - ix) * ch;
-    for (let it = 0; it < nt; it++) {
-      const x = it * cw;
-      if (isColliding(ix, it)) {
-        octx.fillStyle = "#dc2626";
-      } else if (isMarginViolated(ix, it)) {
-        octx.fillStyle = "#f59e0b";
-      } else if (hasClearance && DATA.clearance_grid[ix][it] !== null) {
-        octx.fillStyle = clearanceColor(DATA.clearance_grid[ix][it]);
-      } else {
-        octx.fillStyle = "#10b981";
-      }
-      octx.fillRect(x, y, Math.ceil(cw), Math.ceil(ch));
-    }
-  }
-  heatmapDirty = false;
-  updateStats();
-}
-
-function updateStats() {
   let col = 0, marg = 0, safe = 0;
+  const clrSpan = Math.max(maxClearance - liveMargin, 1e-6);
+  const invSpan = 255.0 / clrSpan;
   for (let ix = 0; ix < nx; ix++) {
+    const rowOff = (nx - 1 - ix) * nt;
+    const cRow = DATA.collision_grid[ix];
+    const pRow = DATA.colliding_pair_ids[ix];
+    const clrRow = hasClearance ? DATA.clearance_grid[ix] : null;
     for (let it = 0; it < nt; it++) {
-      if (isColliding(ix, it)) col++;
-      else if (isMarginViolated(ix, it)) marg++;
-      else safe++;
+      const isCol = filterPairId !== null ? pRow[it].includes(filterPairId) : cRow[it] === 1;
+      if (isCol) {
+        heatmapPixels[rowOff + it] = _COL_RGBA;
+        col++;
+      } else if (clrRow !== null && clrRow[it] !== null) {
+        const v = clrRow[it];
+        if (liveMargin > 0 && v < liveMargin) {
+          heatmapPixels[rowOff + it] = _MARG_RGBA;
+          marg++;
+        } else {
+          const idx = Math.max(0, Math.min(255, Math.round((v - liveMargin) * invSpan)));
+          heatmapPixels[rowOff + it] = _CLR_LUT[idx];
+          safe++;
+        }
+      } else {
+        heatmapPixels[rowOff + it] = _SAFE_RGBA;
+        safe++;
+      }
     }
   }
+  heatmapOctx.putImageData(heatmapImgData, 0, 0);
+  heatmapDirty = false;
   const tot = nx * nt;
   document.getElementById("headerStats").innerHTML =
     `<span>Grid: <strong>${nx}×${nt}</strong></span>` +
@@ -1307,7 +1358,10 @@ function render2D() {
 
   ctx.fillStyle = "#0f172a";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(heatmapOffscreen, PAD.left, PAD.top);
+  const prevSmooth = ctx.imageSmoothingEnabled;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(heatmapOffscreen, PAD.left, PAD.top, plotW, plotH);
+  ctx.imageSmoothingEnabled = prevSmooth;
 
   const cw = plotW / nt;
   const ch = plotH / nx;

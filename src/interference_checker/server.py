@@ -16,7 +16,7 @@ import uuid
 import numpy as np
 import requests
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 from .collision import CollisionEngine
@@ -66,6 +66,7 @@ class SweepJob:
     created_at: float = field(default_factory=time.time)
     payload: dict[str, Any] | None = None
     viewer_html: str | None = None
+    done_response_bytes: bytes | None = None
     mate_meta: dict[str, Any] | None = None
 
 
@@ -596,15 +597,15 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
                 viz_payload = build_visualizer_payload(
                     model, cfg.units, ignore_parts=cfg.collision.ignore_parts
                 )
+                payload_json = json.dumps(payload, separators=(",", ":"))
+                viz_json = json.dumps(viz_payload, separators=(",", ":"))
                 viewer_html = _HTML_TEMPLATE.replace(
-                    "__PAYLOAD_JSON__", json.dumps(payload, separators=(",", ":"))
+                    "__PAYLOAD_JSON__", payload_json
                 ).replace(
-                    "__VIZ_JSON__", json.dumps(viz_payload, separators=(",", ":"))
+                    "__VIZ_JSON__", viz_json
                 )
 
-                job.payload = payload
-                job.viewer_html = viewer_html
-                job.mate_meta = {
+                mate_meta = {
                     "joint1": {
                         "feature_id": insp.elevator_mate.mate_id if insp.elevator_mate else None,
                         "name": insp.elevator_mate.name if insp.elevator_mate else kin.joint1.name,
@@ -622,6 +623,27 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
                         "invert": kin.joint2.invert,
                     },
                 }
+                can_drive = bool(
+                    mate_meta["joint1"]["feature_id"] and mate_meta["joint2"]["feature_id"]
+                )
+                envelope = json.dumps(
+                    {
+                        "job_id": job.job_id,
+                        "status": "done",
+                        "stage": "Done",
+                        "progress": 1.0,
+                        "error": None,
+                        "viewer_url": f"/viewer/{job.job_id}",
+                        "can_drive_mates": can_drive,
+                    },
+                    separators=(",", ":"),
+                )
+                job.payload = payload
+                job.viewer_html = viewer_html
+                job.mate_meta = mate_meta
+                job.done_response_bytes = (
+                    envelope[:-1] + f',"payload":{payload_json}}}'
+                ).encode("utf-8")
                 job.progress = 1.0
                 job.stage = "Done"
                 job.status = "done"
@@ -633,11 +655,13 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
         threading.Thread(target=_worker, daemon=True).start()
         return {"job_id": job_id, "status": job.status}
 
-    @app.get("/api/jobs/{job_id}")
-    def api_job_status(job_id: str) -> dict[str, Any]:
+    @app.get("/api/jobs/{job_id}", response_model=None)
+    def api_job_status(job_id: str) -> Response | dict[str, Any]:
         job = _JOBS.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Sweep job not found")
+        if job.status == "done" and job.done_response_bytes is not None:
+            return Response(content=job.done_response_bytes, media_type="application/json")
         resp: dict[str, Any] = {
             "job_id": job.job_id,
             "status": job.status,
@@ -1568,19 +1592,27 @@ function loadSweepResult(payload, canDrive) {
   const pct = (100 * DATA.summary.safe_poses / Math.max(1, DATA.summary.total_poses)).toFixed(1);
   document.getElementById("mapStats").textContent = `Safe ${pct}%`;
 
-  // Pre-render heatmap offscreen
-  heatmapOffscreen = document.createElement("canvas");
-  heatmapOffscreen.width = PW; heatmapOffscreen.height = PH;
-  const octx = heatmapOffscreen.getContext("2d");
+  // Pre-render heatmap offscreen (1px-per-cell ImageData)
   const nx = DATA.x_values.length, nt = DATA.theta_values.length;
-  const cw = PW / nt, ch = PH / nx;
+  heatmapOffscreen = document.createElement("canvas");
+  heatmapOffscreen.width = Math.max(1, nt); heatmapOffscreen.height = Math.max(1, nx);
+  const octx = heatmapOffscreen.getContext("2d");
+  const imgData = octx.createImageData(heatmapOffscreen.width, heatmapOffscreen.height);
+  const pix = new Uint32Array(imgData.data.buffer);
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const pack = (r, g, b) => isLE
+    ? ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0
+    : ((r << 24) | (g << 16) | (b << 8) | 255) >>> 0;
+  const cCol = pack(220, 38, 38), cMarg = pack(245, 158, 11), cSafe = pack(16, 185, 129);
   for (let ix = 0; ix < nx; ix++) {
-    const y = (nx - 1 - ix) * ch;
+    const rowOff = (nx - 1 - ix) * nt;
+    const colRow = DATA.collision_grid[ix];
+    const margRow = DATA.margin_violation_grid[ix];
     for (let it = 0; it < nt; it++) {
-      octx.fillStyle = DATA.collision_grid[ix][it] ? "#dc2626" : (DATA.margin_violation_grid[ix][it] ? "#f59e0b" : "#10b981");
-      octx.fillRect(it * cw, y, Math.ceil(cw), Math.ceil(ch));
+      pix[rowOff + it] = colRow[it] ? cCol : (margRow[it] ? cMarg : cSafe);
     }
   }
+  octx.putImageData(imgData, 0, 0);
   renderPanelMap();
   updatePoseReadout(lockedCell);
 }
@@ -1598,7 +1630,10 @@ function renderPanelMap() {
   const nx = DATA.x_values.length, nt = DATA.theta_values.length;
   mctx.fillStyle = "#0f172a";
   mctx.fillRect(0, 0, mapCanvas.width, mapCanvas.height);
-  mctx.drawImage(heatmapOffscreen, PAD.left, PAD.top);
+  const prevSmooth = mctx.imageSmoothingEnabled;
+  mctx.imageSmoothingEnabled = false;
+  mctx.drawImage(heatmapOffscreen, PAD.left, PAD.top, PW, PH);
+  mctx.imageSmoothingEnabled = prevSmooth;
   mctx.strokeStyle = "#475569";
   mctx.strokeRect(PAD.left, PAD.top, PW, PH);
 

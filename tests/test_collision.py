@@ -91,3 +91,75 @@ def test_build_pose_scene() -> None:
     engine = CollisionEngine(model)
     scene = engine.build_pose_scene(0.0, math.radians(-45.0))
     assert len(scene.geometry) == len(model.parts)
+
+
+def test_shared_base_mesh_and_parallel_1d_and_full_ignore() -> None:
+    """Verify base_mesh BVH deduplication, lazy clearance, 1D fork sweep, and ignore_pairs."""
+    base_box = trimesh.creation.box(extents=(0.12, 0.08, 0.06))
+    tf_s1 = trimesh.transformations.translation_matrix((0.45, 0.0, 0.15))
+    tf_s2 = trimesh.transformations.compose_matrix(
+        angles=(0.3, -0.2, 0.5), translate=(0.50, 0.10, 0.55)
+    )
+    tf_arm = trimesh.transformations.translation_matrix((0.35, 0.0, 0.28))
+
+    def _xform(m: trimesh.Trimesh, tf: np.ndarray) -> trimesh.Trimesh:
+        c = m.copy()
+        c.apply_transform(tf)
+        return c
+
+    kin = ElevatorArmKinematics(
+        elevator_axis=np.array([0.0, 0.0, 1.0]),
+        arm_pivot=np.array([0.10, 0.0, 0.28]),
+        arm_axis=np.array([0.0, -1.0, 0.0]),
+    )
+    elev_mesh = trimesh.creation.box(extents=(0.05, 0.14, 0.14))
+    elev_mesh.apply_translation((0.02, 0.0, 0.28))
+
+    # Model with shared base_mesh + base_transform vs unshared meshes
+    shared_model = RobotModel(
+        parts=[
+            PartMesh("Static A", "static", _xform(base_box, tf_s1), base_mesh=base_box, base_transform=tf_s1),
+            PartMesh("Static B", "static", _xform(base_box, tf_s2), base_mesh=base_box, base_transform=tf_s2),
+            PartMesh("Elevator", "elevator", elev_mesh),
+            PartMesh("Arm", "arm", _xform(base_box, tf_arm), base_mesh=base_box, base_transform=tf_arm),
+        ],
+        kinematics=kin,
+    )
+    plain_model = RobotModel(
+        parts=[
+            PartMesh("Static A", "static", _xform(base_box, tf_s1)),
+            PartMesh("Static B", "static", _xform(base_box, tf_s2)),
+            PartMesh("Elevator", "elevator", elev_mesh.copy()),
+            PartMesh("Arm", "arm", _xform(base_box, tf_arm)),
+        ],
+        kinematics=kin,
+    )
+
+    eng_shared = CollisionEngine(shared_model, check_arm_vs_static=True, check_arm_vs_elevator=True, check_elevator_vs_static=True)
+    eng_plain = CollisionEngine(plain_model, check_arm_vs_static=True, check_arm_vs_elevator=True, check_elevator_vs_static=True)
+
+    # Trigger binary check first, then exact clearance with nt=52 (>=48 triggers 1D fork parallel!)
+    xs = np.linspace(0.0, 0.6, 5)
+    thetas = np.linspace(-math.pi / 2, math.pi / 2, 52)
+    res_bin = eng_shared.sweep(xs, thetas, compute_clearance=False)
+    res_shared = eng_shared.sweep(xs, thetas, compute_clearance=True)
+    res_plain = eng_plain.sweep(xs, thetas, compute_clearance=True, workers=1)
+
+    assert np.array_equal(res_bin.collision_grid, res_shared.collision_grid)
+    assert np.array_equal(res_shared.collision_grid, res_plain.collision_grid)
+    assert res_shared.clearance_grid_m is not None and res_plain.clearance_grid_m is not None
+    assert np.allclose(res_shared.clearance_grid_m, res_plain.clearance_grid_m, atol=1e-5)
+
+    # Ignoring all pairs between arm and static skips arm-vs-static cleanly
+    eng_ign_all = CollisionEngine(
+        shared_model,
+        check_arm_vs_static=True,
+        check_arm_vs_elevator=False,
+        check_elevator_vs_static=False,
+        ignore_pairs=[("Arm", "Static*")],
+    )
+    res_ign_all = eng_ign_all.sweep(xs[:3], thetas[:5], compute_clearance=True)
+    assert res_ign_all.colliding_poses == 0
+    assert res_ign_all.clearance_grid_m is not None
+    assert np.all(np.isnan(res_ign_all.clearance_grid_m))
+

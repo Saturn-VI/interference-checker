@@ -340,3 +340,66 @@ def test_batched_partstudio_tessellatedfaces_export(tmp_path: Path) -> None:
     assert client.partstudio_batch_calls == 2
     assert client.stl_downloads == 0
 
+
+def test_tessellated_body_formats_and_mem_cache_invalidation(tmp_path: Path) -> None:
+    from interference_checker.onshape import (
+        _mem_cache_get,
+        _mem_cache_put,
+        _tessellated_body_to_trimesh,
+        clear_mesh_cache,
+    )
+
+    box = trimesh.creation.box(extents=(0.2, 0.2, 0.2))
+    verts = box.vertices
+    faces = box.faces
+
+    # 1) Indexed dict facetPoints + indices
+    m_idx_dict = _tessellated_body_to_trimesh(
+        {
+            "id": "b1",
+            "facetPoints": [{"x": float(v[0]), "y": float(v[1]), "z": float(v[2])} for v in verts],
+            "faces": [{"facets": [{"indices": [int(a), int(b), int(c)]} for a, b, c in faces]}],
+        }
+    )
+    assert len(m_idx_dict.faces) == len(faces)
+
+    # 2) Flat numeric fallback_points + indices
+    m_idx_flat = _tessellated_body_to_trimesh(
+        {"id": "b2", "faces": [{"facets": [{"indices": [int(a), int(b), int(c)]} for a, b, c in faces]}]},
+        fallback_points=verts.reshape(-1).tolist(),
+    )
+    assert len(m_idx_flat.faces) == len(faces)
+
+    # 3) List-of-lists explicit vertices
+    m_vtx_list = _tessellated_body_to_trimesh(
+        {
+            "id": "b3",
+            "faces": [
+                {
+                    "facets": [
+                        {"vertices": [verts[a].tolist(), verts[b].tolist(), verts[c].tolist()]}
+                        for a, b, c in faces
+                    ]
+                }
+            ],
+        }
+    )
+    assert len(m_vtx_list.faces) == len(faces)
+
+    # 4) In-memory STL cache hit & invalidation when file changes on disk
+    clear_mesh_cache()
+    stl_path = tmp_path / "part.stl"
+    stl_path.write_bytes(_box_stl_bytes((0.1, 0.1, 0.1)))
+    assert _mem_cache_get(stl_path) is None
+    _mem_cache_put(stl_path, box)
+    assert _mem_cache_get(stl_path) is box
+
+    # Rewrite file with different content/size -> cache must miss!
+    big_box = trimesh.creation.icosphere(subdivisions=2)
+    buf = io.BytesIO()
+    big_box.export(buf, file_type="stl")
+    stl_path.write_bytes(buf.getvalue())
+    assert _mem_cache_get(stl_path) is None
+    clear_mesh_cache()
+
+

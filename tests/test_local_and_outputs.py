@@ -101,3 +101,67 @@ def test_cli_init_config_and_demo(tmp_path: Path) -> None:
     assert (demo_out / "demo_collision_map.csv").is_file()
     assert (demo_out / "demo_collision_map.json").is_file()
     assert (demo_out / "sample_colliding_pose.glb").is_file()
+
+
+def test_outputs_vectorized_helpers_edge_cases() -> None:
+    import numpy as np
+    import trimesh
+    from interference_checker.collision import SweepResult
+    from interference_checker.outputs import (
+        _cluster_decimate,
+        _compute_safe_theta_intervals,
+        build_json_payload,
+    )
+
+    # Safe theta intervals across empty, all-safe, all-unsafe, and alternating patterns
+    xs = np.array([0.0, 1.0, 2.0, 3.0])
+    thetas = np.array([-10.0, 0.0, 10.0, 20.0, 30.0])
+    unsafe = np.array(
+        [
+            [False, False, False, False, False],  # all safe
+            [True, True, True, True, True],       # all unsafe
+            [False, True, False, False, True],    # [-10,-10], [10,20]
+            [True, False, True, False, False],    # [0,0], [20,30]
+        ],
+        dtype=bool,
+    )
+    rows = _compute_safe_theta_intervals(xs, thetas, unsafe)
+    assert rows[0]["safe_theta_intervals"] == [[-10.0, 30.0]]
+    assert rows[1]["safe_theta_intervals"] == []
+    assert rows[2]["safe_theta_intervals"] == [[-10.0, -10.0], [10.0, 20.0]]
+    assert rows[3]["safe_theta_intervals"] == [[0.0, 0.0], [20.0, 30.0]]
+
+    # Cluster decimate both 21-bit fast path and >21-bit fallback
+    sphere = trimesh.creation.icosphere(subdivisions=2)
+    dv, df = _cluster_decimate(
+        np.asarray(sphere.vertices, dtype=np.float32),
+        np.asarray(sphere.faces, dtype=np.int32),
+        voxel=0.25,
+    )
+    assert len(dv) > 0 and len(df) > 0
+    # Huge span forces fallback to axis=0 np.unique
+    verts_huge = np.asarray(sphere.vertices, dtype=np.float64).copy()
+    verts_huge[0, 0] += 1e7
+    dv2, df2 = _cluster_decimate(verts_huge, np.asarray(sphere.faces, dtype=np.int32), voxel=0.1)
+    assert len(dv2) > 0 and len(df2) > 0
+
+    # build_json_payload with NaN values in clearance_grid
+    clr = np.full((4, 5), 0.05, dtype=np.float64)
+    clr[1, 2] = np.nan
+    res = SweepResult(
+        x_values_m=xs,
+        theta_values_rad=np.radians(thetas),
+        collision_grid=unsafe,
+        clearance_grid_m=clr,
+        margin_violation_grid=np.zeros((4, 5), dtype=bool),
+        clearance_margin_m=0.0,
+        colliding_pairs_grid=[[[] for _ in range(5)] for _ in range(4)],
+        closest_pair_grid=[[("A", "B") for _ in range(5)] for _ in range(4)],
+        pair_collision_counts={},
+        ignored_always_colliding_pairs=[],
+        elapsed_seconds=0.1,
+    )
+    payload = build_json_payload(res, UnitsConfig())
+    assert payload["clearance_grid"][1][2] is None
+    assert payload["clearance_grid"][0][0] is not None
+
