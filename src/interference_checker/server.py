@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 import gc
+import gzip
 import json
 import os
 import secrets
@@ -74,9 +75,22 @@ class SweepJob:
     error: str | None = None
     created_at: float = field(default_factory=time.time)
     payload: dict[str, Any] | None = None
-    viewer_html: str | None = None
-    done_response_bytes: bytes | None = None
+    # Large finished responses are stored gzip-compressed only (~5-10x less RAM per job).
+    viewer_html_gz: bytes | None = None
+    done_response_gz: bytes | None = None
     mate_meta: dict[str, Any] | None = None
+
+
+def _gzip_response(body_gz: bytes, mimetype: str) -> Response:
+    """Serve pre-gzipped bytes directly, or decompress for clients without gzip support."""
+    accept = request.headers.get("Accept-Encoding", "")
+    if "gzip" in accept.lower():
+        resp = Response(body_gz, mimetype=mimetype)
+        resp.headers["Content-Encoding"] = "gzip"
+    else:
+        resp = Response(gzip.decompress(body_gz), mimetype=mimetype)
+    resp.headers["Vary"] = "Accept-Encoding"
+    return resp
 
 
 _SESSIONS: dict[str, OAuthSession] = {}
@@ -824,17 +838,17 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                     nx_r, nt_r = result.shape
                     p1 = ("Excluded range", kin.joint1.name)
                     p2 = ("Excluded range", kin.joint2.name)
-                    for ix in range(nx_r):
-                        for it in range(nt_r):
-                            if ex1[ix] or ex2[it]:
-                                result.collision_grid[ix, it] = True
-                                result.margin_violation_grid[ix, it] = False
-                                if result.clearance_grid_m is not None:
-                                    result.clearance_grid_m[ix, it] = 0.0
-                                if ex1[ix] and p1 not in result.colliding_pairs_grid[ix][it]:
-                                    result.colliding_pairs_grid[ix][it].append(p1)
-                                if ex2[it] and p2 not in result.colliding_pairs_grid[ix][it]:
-                                    result.colliding_pairs_grid[ix][it].append(p2)
+                    ex_mask = np.asarray(ex1, dtype=bool)[:, None] | np.asarray(ex2, dtype=bool)[None, :]
+                    result.collision_grid[ex_mask] = True
+                    result.margin_violation_grid[ex_mask] = False
+                    if result.clearance_grid_m is not None:
+                        result.clearance_grid_m[ex_mask] = 0.0
+                    for ix, it in zip(*np.nonzero(ex_mask)):
+                        cell = result.colliding_pairs_grid[ix][it]
+                        if ex1[ix] and p1 not in cell:
+                            cell.append(p1)
+                        if ex2[it] and p2 not in cell:
+                            cell.append(p2)
                     if np.any(ex1):
                         result.pair_collision_counts[p1] = int(np.count_nonzero(ex1)) * nt_r
                     if np.any(ex2):
@@ -891,11 +905,13 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                 )
                 # Drop Python dict payload once pre-serialized JSON bytes are stored to save RAM.
                 job.payload = None
-                job.viewer_html = viewer_html
+                job.viewer_html_gz = gzip.compress(viewer_html.encode("utf-8"), compresslevel=6)
+                del viewer_html, viz_json
                 job.mate_meta = mate_meta
-                job.done_response_bytes = (
-                    envelope[:-1] + f',"payload":{payload_json}}}'
-                ).encode("utf-8")
+                job.done_response_gz = gzip.compress(
+                    (envelope[:-1] + f',"payload":{payload_json}}}').encode("utf-8"),
+                    compresslevel=6,
+                )
                 job.progress = 1.0
                 job.stage = "Done"
                 job.status = "done"
@@ -914,8 +930,8 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
         job = _JOBS.get(job_id)
         if job is None:
             raise _APIError(404, "Sweep job not found")
-        if job.status == "done" and job.done_response_bytes is not None:
-            return Response(job.done_response_bytes, mimetype="application/json")
+        if job.status == "done" and job.done_response_gz is not None:
+            return _gzip_response(job.done_response_gz, "application/json")
         resp: dict[str, Any] = {
             "job_id": job.job_id,
             "status": job.status,
@@ -936,9 +952,9 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
     @app.get("/viewer/<job_id>")
     def full_viewer(job_id: str):
         job = _JOBS.get(job_id)
-        if job is None or job.viewer_html is None:
+        if job is None or job.viewer_html_gz is None:
             raise _APIError(404, "Completed sweep viewer not found")
-        return Response(job.viewer_html, mimetype="text/html")
+        return _gzip_response(job.viewer_html_gz, "text/html")
 
     @app.post("/api/set-pose")
     def api_set_pose():
@@ -2509,16 +2525,40 @@ function findMinimalPath(start, goal) {
     return [start, bestM, goal];
   }
 
-  // Fallback A* + greedy LOS simplification for >=3 segment mazes (wraparound-aware)
+  // Fallback A* (binary heap, lazy deletion) + greedy LOS simplification for >=3 segment mazes (wraparound-aware)
   const N = nx * nt, gScore = new Float64Array(N).fill(Infinity), prev = new Int32Array(N).fill(-1), closed = new Uint8Array(N);
-  const open = new Map();
+  const hK = [], hF = [];
+  const hPush = (k, f) => {
+    let i = hK.length; hK.push(k); hF.push(f);
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (hF[p] <= f) break;
+      hK[i] = hK[p]; hF[i] = hF[p]; i = p;
+    }
+    hK[i] = k; hF[i] = f;
+  };
+  const hPop = () => {
+    const top = hK[0], lastK = hK.pop(), lastF = hF.pop(), n = hK.length;
+    if (n > 0) {
+      let i = 0;
+      while (true) {
+        let c = 2 * i + 1;
+        if (c >= n) break;
+        if (c + 1 < n && hF[c + 1] < hF[c]) c++;
+        if (hF[c] >= lastF) break;
+        hK[i] = hK[c]; hF[i] = hF[c]; i = c;
+      }
+      hK[i] = lastK; hF[i] = lastF;
+    }
+    return top;
+  };
   const sK = start.ix * nt + start.it, gK = goal.ix * nt + goal.it;
   gScore[sK] = 0;
-  open.set(sK, Math.hypot(wrappedDelta(start.ix, goal.ix, nx, wx), wrappedDelta(start.it, goal.it, nt, wt)));
+  hPush(sK, Math.hypot(wrappedDelta(start.ix, goal.ix, nx, wx), wrappedDelta(start.it, goal.it, nt, wt)));
   const dirs = [[-1,0,1],[1,0,1],[0,-1,1],[0,1,1],[-1,-1,1.414],[-1,1,1.414],[1,-1,1.414],[1,1,1.414]];
-  while (open.size > 0) {
-    let cur = -1, bf = Infinity;
-    for (const [k, f] of open) if (f < bf) { bf = f; cur = k; }
+  while (hK.length > 0) {
+    const cur = hPop();
+    if (closed[cur]) continue;
     if (cur === gK) {
       const raw = [];
       for (let p = gK; p !== -1; p = prev[p]) raw.push({ ix: Math.floor(p / nt), it: p % nt });
@@ -2532,7 +2572,7 @@ function findMinimalPath(start, goal) {
       }
       return collapsePanelCorners(out);
     }
-    open.delete(cur); closed[cur] = 1;
+    closed[cur] = 1;
     const cix = Math.floor(cur / nt), cit = cur % nt;
     for (let d = 0; d < 8; d++) {
       let nix = cix + dirs[d][0], nit = cit + dirs[d][1];
@@ -2545,7 +2585,7 @@ function findMinimalPath(start, goal) {
       const ng = gScore[cur] + dirs[d][2];
       if (ng < gScore[nk]) {
         gScore[nk] = ng; prev[nk] = cur;
-        open.set(nk, ng + Math.hypot(wrappedDelta(nix, goal.ix, nx, wx), wrappedDelta(nit, goal.it, nt, wt)));
+        hPush(nk, ng + Math.hypot(wrappedDelta(nix, goal.ix, nx, wx), wrappedDelta(nit, goal.it, nt, wt)));
       }
     }
   }

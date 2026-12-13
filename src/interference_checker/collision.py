@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from typing import Any, Callable, Literal
@@ -15,6 +15,7 @@ import weakref
 
 import fcl
 import numpy as np
+from scipy.spatial import ConvexHull, HalfspaceIntersection
 import trimesh
 
 from .kinematics import ElevatorArmKinematics, TwoDofKinematics
@@ -37,20 +38,60 @@ def normalize_group_name(name: str) -> GroupName:
     return _GROUP_ALIASES[key]
 
 
-@dataclass
 class PartMesh:
-    """A named rigid mesh in the CAD reference world frame (meters)."""
+    """A named rigid mesh in the CAD reference world frame (meters).
 
-    name: str
-    group: GroupName
-    mesh: trimesh.Trimesh
-    occurrence_path: tuple[str, ...] = ()
-    metadata: dict[str, str] = field(default_factory=dict)
-    base_mesh: trimesh.Trimesh | None = field(default=None, repr=False, compare=False)
-    base_transform: np.ndarray | None = field(default=None, repr=False, compare=False)
+    When `base_mesh` and `base_transform` are provided, `mesh` can be omitted (`None`)
+    and will only be materialized lazily if external code accesses `part.mesh`.
+    """
 
-    def __post_init__(self) -> None:
-        self.group = normalize_group_name(self.group)
+    def __init__(
+        self,
+        name: str,
+        group: GroupName,
+        mesh: trimesh.Trimesh | None = None,
+        occurrence_path: tuple[str, ...] = (),
+        metadata: dict[str, str] | None = None,
+        base_mesh: trimesh.Trimesh | None = None,
+        base_transform: np.ndarray | None = None,
+    ) -> None:
+        if mesh is None and base_mesh is None:
+            raise ValueError(f"PartMesh '{name}' requires either `mesh` or `base_mesh`.")
+        self.name = name
+        self.group: GroupName = normalize_group_name(group)
+        self._mesh = mesh
+        self.occurrence_path = tuple(occurrence_path)
+        self.metadata: dict[str, str] = dict(metadata) if metadata is not None else {}
+        self.base_mesh = base_mesh
+        self.base_transform = base_transform
+
+    @property
+    def is_empty(self) -> bool:
+        src = self.base_mesh if self.base_mesh is not None else self._mesh
+        return src is None or len(src.faces) == 0 or len(src.vertices) == 0
+
+    @property
+    def mesh(self) -> trimesh.Trimesh:
+        if self._mesh is None:
+            assert self.base_mesh is not None
+            if self.base_transform is None:
+                self._mesh = self.base_mesh
+            else:
+                tf = np.asarray(self.base_transform, dtype=np.float64)
+                verts = (self.base_mesh.vertices.view(np.ndarray) @ tf[:3, :3].T) + tf[:3, 3]
+                self._mesh = trimesh.Trimesh(
+                    vertices=verts,
+                    faces=self.base_mesh.faces.view(np.ndarray),
+                    process=False,
+                )
+        return self._mesh
+
+    @mesh.setter
+    def mesh(self, value: trimesh.Trimesh | None) -> None:
+        self._mesh = value
+
+    def __repr__(self) -> str:
+        return f"PartMesh(name={self.name!r}, group={self.group!r}, occurrence_path={self.occurrence_path!r})"
 
 
 @dataclass
@@ -189,6 +230,54 @@ def _is_mesh_convex(mesh: trimesh.Trimesh) -> bool:
     return bool(tmp.is_convex)
 
 
+# 26 unit directions ({-1, 0, +1}^3 \ {0}) for conservative outer 26-DOP convex polytopes.
+_DOP26_RAW = np.array(
+    [
+        [x, y, z]
+        for x in (-1, 0, 1)
+        for y in (-1, 0, 1)
+        for z in (-1, 0, 1)
+        if (x != 0 or y != 0 or z != 0)
+    ],
+    dtype=np.float64,
+)
+_DOP26_DIRS = np.ascontiguousarray(
+    _DOP26_RAW / np.linalg.norm(_DOP26_RAW, axis=1, keepdims=True)
+)
+_BOX_TRIS = np.array(
+    [
+        [0, 2, 1],
+        [1, 2, 3],
+        [4, 5, 6],
+        [5, 7, 6],
+        [0, 1, 4],
+        [1, 5, 4],
+        [2, 6, 3],
+        [3, 6, 7],
+        [0, 4, 2],
+        [2, 4, 6],
+        [1, 3, 5],
+        [3, 7, 5],
+    ],
+    dtype=np.int64,
+)
+_PROXY_HEAVY_FACE_THRESHOLD = 800
+_EYE3 = np.eye(3, dtype=np.float64)
+_CORNER_SIGNS = np.array(
+    [
+        [-1.0, -1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, 1.0, 1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, -1.0],
+        [1.0, 1.0, 1.0],
+    ],
+    dtype=np.float64,
+)
+
+
 def _bounds_to_corners(b0: np.ndarray, b1: np.ndarray) -> np.ndarray:
     """Build (8, 3) corners for a 3D AABB `[b0, b1]`."""
     return np.array(
@@ -215,12 +304,111 @@ def _transform_corners_batch(corners: np.ndarray, mat: np.ndarray) -> tuple[np.n
     return pts.min(axis=1), pts.max(axis=1)
 
 
+def _transform_corners_grid(corners: np.ndarray, mats: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Transform `(P, 8, 3)` corners across `(M, 4, 4)` matrices -> `(M, P, 3)` `(mins, maxs)`."""
+    m = len(mats)
+    p = len(corners)
+    if p == 0 or m == 0:
+        empty = np.empty((m, p, 3), dtype=np.float64)
+        return empty, empty
+    pts = np.einsum("pck,mjk->mpcj", corners, mats[:, :3, :3]) + mats[:, None, None, :3, 3]
+    return pts.min(axis=2), pts.max(axis=2)
+
+
+def _build_box_proxy_bvh(b0: np.ndarray, b1: np.ndarray) -> tuple[fcl.BVHModel, np.ndarray]:
+    """Build a 12-triangle solid AABB proxy BVH (for pairing light parts with heavy 26-DOP proxies)."""
+    pad = 1e-5
+    corners = _bounds_to_corners(b0 - pad, b1 + pad)
+    bvh = fcl.BVHModel()
+    bvh.beginModel(num_tris_=12, num_vertices_=8)
+    bvh.addSubModel(verts=corners, triangles=_BOX_TRIS)
+    bvh.endModel()
+    return bvh, 0.5 * (b0 + b1)
+
+
+def _build_dop26_proxy(
+    mesh: trimesh.Trimesh, b0: np.ndarray, b1: np.ndarray
+) -> tuple[fcl.BVHModel, np.ndarray | None, np.ndarray]:
+    """Build a guaranteed outer 26-DOP convex polytope BVH (`M <= P(M)`).
+
+    Every mesh vertex `v` satisfies `_DOP26_DIRS @ v <= h - 1e-5 < h`, and `center = mean(V)`
+    is strictly interior to all 26 halfspaces even for degenerate flat meshes.
+    Falls back to the 12-triangle AABB box proxy if Qhull fails.
+    """
+    v = np.asarray(mesh.vertices.view(np.ndarray), dtype=np.float64)
+    center = v.mean(axis=0)
+    h = (v @ _DOP26_DIRS.T).max(axis=0) + 1e-5
+    try:
+        hs = np.hstack((_DOP26_DIRS, -h[:, None]))
+        hs_res = HalfspaceIntersection(hs, center)
+        pts = np.ascontiguousarray(hs_res.intersections, dtype=np.float64)
+        ch = ConvexHull(pts)
+        tris = np.ascontiguousarray(ch.simplices, dtype=np.int64)
+        bvh = fcl.BVHModel()
+        bvh.beginModel(num_tris_=len(tris), num_vertices_=len(pts))
+        bvh.addSubModel(verts=pts, triangles=tris)
+        bvh.endModel()
+        return bvh, h, center
+    except Exception:
+        bvh, box_c = _build_box_proxy_bvh(b0, b1)
+        return bvh, None, box_c
+
+
 @dataclass
 class _SharedGeomEntry:
     mesh: trimesh.Trimesh
+    n_faces: int = 0
+    local_min: np.ndarray | None = None
+    local_max: np.ndarray | None = None
+    local_corners: np.ndarray | None = None
+    obb_center_local: np.ndarray | None = None
+    obb_axes_local: np.ndarray | None = None  # (3, 3) rows = orthonormal principal axes
+    obb_h_local: np.ndarray | None = None
     is_convex: bool | None = None
     col_geom: Any = None
     dist_geom: Any = None
+    proxy_bvh: Any = None
+    proxy_h: np.ndarray | None = None  # (26,) if 26-DOP else None (uses local_min/local_max box)
+    proxy_center: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        v = np.asarray(self.mesh.vertices.view(np.ndarray), dtype=np.float64)
+        self.n_faces = len(self.mesh.faces)
+        b0 = np.asarray(v.min(axis=0), dtype=np.float64)
+        b1 = np.asarray(v.max(axis=0), dtype=np.float64)
+        self.local_min = b0
+        self.local_max = b1
+
+        c_aabb = 0.5 * (b0 + b1)
+        h_aabb = 0.5 * (b1 - b0)
+        aabb_corners = _bounds_to_corners(b0, b1)
+
+        # Compute principal-axis tight OBB via covariance eigendecomposition; adopt if tighter than AABB.
+        if len(v) >= 8:
+            step = max(1, len(v) // 2048)
+            vs = v[::step]
+            vc = vs - vs.mean(axis=0)
+            _, eigvecs = np.linalg.eigh(vc.T @ vc)
+            # Exact projection over ALL vertices guarantees 100% containment.
+            proj = v @ eigvecs
+            pmin = proj.min(axis=0)
+            pmax = proj.max(axis=0)
+            h_pca = 0.5 * (pmax - pmin)
+            vol_aabb = float(np.maximum(h_aabb, 1e-9).prod())
+            vol_pca = float(np.maximum(h_pca, 1e-9).prod())
+            if vol_pca < 0.92 * vol_aabb:
+                c_pca = eigvecs @ (0.5 * (pmin + pmax))
+                axes_pca = np.ascontiguousarray(eigvecs.T)
+                self.obb_center_local = c_pca
+                self.obb_axes_local = axes_pca
+                self.obb_h_local = h_pca
+                self.local_corners = c_pca[None, :] + ((_CORNER_SIGNS * h_pca[None, :]) @ axes_pca)
+                return
+
+        self.obb_center_local = c_aabb
+        self.obb_axes_local = _EYE3
+        self.obb_h_local = h_aabb
+        self.local_corners = aabb_corners
 
 
 _BASE_GEOM_LOCK = threading.Lock()
@@ -263,23 +451,29 @@ class CollisionEngine:
         self.ignore_distance_pairs = [(a, b) for a, b in (ignore_distance_pairs or [])]
 
         self._creq = fcl.CollisionRequest()
-        self._dreq = fcl.DistanceRequest(enable_signed_distance=True)
+        self._dreq = fcl.DistanceRequest(enable_signed_distance=False)
         self._identity_tf = np.eye(4, dtype=np.float64)
         self._group_transforms: dict[GroupName, np.ndarray] = {
-            "static": self._identity_tf,
-            "elevator": self._identity_tf,
-            "arm": self._identity_tf,
+            "static": self._identity_tf.copy(),
+            "elevator": self._identity_tf.copy(),
+            "arm": self._identity_tf.copy(),
         }
-        self._group_seq: dict[GroupName, int] = {"static": 0, "elevator": 0, "arm": 0}
+        self._group_rot_seq: dict[GroupName, int] = {"static": 0, "elevator": 0, "arm": 0}
+        self._group_tf_seq: dict[GroupName, int] = {"static": 0, "elevator": 0, "arm": 0}
 
         if _shared_state is not None:
             self._parts_by_group = _shared_state["parts_by_group"]
             self._part_names = _shared_state["part_names"]
             self._part_geom_keys = _shared_state["part_geom_keys"]
             self._part_local_tfs = _shared_state["part_local_tfs"]
+            self._part_inv_local_tfs = _shared_state["part_inv_local_tfs"]
+            self._part_n_faces = _shared_state["part_n_faces"]
             self._world_mins = _shared_state["world_mins"]
             self._world_maxs = _shared_state["world_maxs"]
             self._local_corners = _shared_state["local_corners"]
+            self._obb_c_cad = _shared_state["obb_c_cad"]
+            self._obb_axes_cad = _shared_state["obb_axes_cad"]
+            self._obb_h = _shared_state["obb_h"]
             self._geom_cache = _shared_state["geom_cache"]
         else:
             self._parts_by_group: dict[GroupName, list[PartMesh]] = {
@@ -302,6 +496,16 @@ class CollisionEngine:
                 "elevator": [],
                 "arm": [],
             }
+            self._part_inv_local_tfs: dict[GroupName, list[np.ndarray | None]] = {
+                "static": [],
+                "elevator": [],
+                "arm": [],
+            }
+            self._part_n_faces: dict[GroupName, list[int]] = {
+                "static": [],
+                "elevator": [],
+                "arm": [],
+            }
             self._geom_cache: dict[int, _SharedGeomEntry] = {}
             corners_by_group: dict[GroupName, list[np.ndarray]] = {
                 "static": [],
@@ -318,10 +522,26 @@ class CollisionEngine:
                 "elevator": [],
                 "arm": [],
             }
+            obb_c_by_group: dict[GroupName, list[np.ndarray]] = {
+                "static": [],
+                "elevator": [],
+                "arm": [],
+            }
+            obb_axes_by_group: dict[GroupName, list[np.ndarray]] = {
+                "static": [],
+                "elevator": [],
+                "arm": [],
+            }
+            obb_h_by_group: dict[GroupName, list[np.ndarray]] = {
+                "static": [],
+                "elevator": [],
+                "arm": [],
+            }
 
+            eye3 = np.eye(3, dtype=np.float64)
             used_names: set[str] = set()
             for part in model.parts:
-                if len(part.mesh.faces) == 0 or len(part.mesh.vertices) == 0:
+                if part.is_empty:
                     continue
                 if self.ignore_parts and _matches_any(part.name, self.ignore_parts):
                     continue
@@ -336,7 +556,7 @@ class CollisionEngine:
                 wrapped = PartMesh(
                     name=unique_name,
                     group=part.group,
-                    mesh=part.mesh,
+                    mesh=part._mesh,
                     occurrence_path=part.occurrence_path,
                     metadata=part.metadata,
                     base_mesh=part.base_mesh,
@@ -346,60 +566,153 @@ class CollisionEngine:
                 self._parts_by_group[grp].append(wrapped)
                 self._part_names[grp].append(unique_name)
 
-                bounds = part.mesh.bounds
-                w0 = np.asarray(bounds[0], dtype=np.float64)
-                w1 = np.asarray(bounds[1], dtype=np.float64)
-                mins_by_group[grp].append(w0)
-                maxs_by_group[grp].append(w1)
-
                 if part.base_mesh is not None and part.base_transform is not None:
                     gkey = id(part.base_mesh)
-                    if gkey not in self._geom_cache:
-                        self._geom_cache[gkey] = _get_or_create_base_entry(part.base_mesh)
+                    entry = self._geom_cache.get(gkey)
+                    if entry is None:
+                        entry = _get_or_create_base_entry(part.base_mesh)
+                        self._geom_cache[gkey] = entry
                     ltf = np.asarray(part.base_transform, dtype=np.float64)
+                    r_loc = ltf[:3, :3]
+                    t_loc = ltf[:3, 3]
                     self._part_geom_keys[grp].append(gkey)
                     self._part_local_tfs[grp].append(ltf)
-                    bb = part.base_mesh.bounds
-                    base_c = _bounds_to_corners(
-                        np.asarray(bb[0], dtype=np.float64),
-                        np.asarray(bb[1], dtype=np.float64),
+                    self._part_inv_local_tfs[grp].append(np.linalg.inv(ltf))
+                    self._part_n_faces[grp].append(entry.n_faces)
+
+                    assert (
+                        entry.local_min is not None
+                        and entry.local_max is not None
+                        and entry.local_corners is not None
+                        and entry.obb_center_local is not None
+                        and entry.obb_axes_local is not None
+                        and entry.obb_h_local is not None
                     )
-                    # Exact CAD-world OBB corners so rotated base instances avoid double-box slack.
-                    cad_c = (base_c @ ltf[:3, :3].T) + ltf[:3, 3]
+                    cad_c = (entry.local_corners @ r_loc.T) + t_loc
                     corners_by_group[grp].append(cad_c)
+
+                    # Fast exact world AABB without materializing a transformed vertex copy:
+                    # For axis-aligned / 90-deg permutation transforms (~95% of CAD parts),
+                    # the 8 transformed local AABB corners have the exact same min/max as all vertices.
+                    if int(np.count_nonzero(np.abs(r_loc) > 1e-12)) <= 3:
+                        aabb_c = (_bounds_to_corners(entry.local_min, entry.local_max) @ r_loc.T) + t_loc
+                        w0 = aabb_c.min(axis=0)
+                        w1 = aabb_c.max(axis=0)
+                    elif part._mesh is not None:
+                        bounds = part._mesh.bounds
+                        w0 = np.asarray(bounds[0], dtype=np.float64)
+                        w1 = np.asarray(bounds[1], dtype=np.float64)
+                    else:
+                        v_base = part.base_mesh.vertices.view(np.ndarray)
+                        proj = v_base @ r_loc.T
+                        w0 = proj.min(axis=0) + t_loc
+                        w1 = proj.max(axis=0) + t_loc
+                    mins_by_group[grp].append(w0)
+                    maxs_by_group[grp].append(w1)
+
+                    col_scales = np.linalg.norm(r_loc, axis=0)
+                    s0 = float(col_scales[0])
+                    if s0 > 1e-12 and bool(np.allclose(col_scales, s0, rtol=1e-5, atol=1e-8)):
+                        u_rot = r_loc / s0
+                        obb_c_by_group[grp].append((r_loc @ entry.obb_center_local) + t_loc)
+                        obb_axes_by_group[grp].append(
+                            np.ascontiguousarray(entry.obb_axes_local @ u_rot.T)
+                        )
+                        obb_h_by_group[grp].append(entry.obb_h_local * s0)
+                    else:
+                        c_loc = 0.5 * (entry.local_min + entry.local_max)
+                        h_raw = 0.5 * (entry.local_max - entry.local_min)
+                        safe_scales = np.where(col_scales > 1e-12, col_scales, 1.0)
+                        u_cols = r_loc / safe_scales[None, :]
+                        obb_c_by_group[grp].append((r_loc @ c_loc) + t_loc)
+                        obb_axes_by_group[grp].append(np.ascontiguousarray(u_cols.T))
+                        obb_h_by_group[grp].append(h_raw * safe_scales)
                 else:
-                    gkey = id(part.mesh)
-                    if gkey not in self._geom_cache:
-                        self._geom_cache[gkey] = _SharedGeomEntry(mesh=part.mesh)
+                    m_obj = part.mesh
+                    gkey = id(m_obj)
+                    entry = self._geom_cache.get(gkey)
+                    if entry is None:
+                        entry = _SharedGeomEntry(mesh=m_obj)
+                        self._geom_cache[gkey] = entry
+                    assert (
+                        entry.local_min is not None
+                        and entry.local_max is not None
+                        and entry.local_corners is not None
+                        and entry.obb_center_local is not None
+                        and entry.obb_axes_local is not None
+                        and entry.obb_h_local is not None
+                    )
+                    w0 = entry.local_min
+                    w1 = entry.local_max
+                    mins_by_group[grp].append(w0)
+                    maxs_by_group[grp].append(w1)
                     self._part_geom_keys[grp].append(gkey)
                     self._part_local_tfs[grp].append(None)
-                    corners_by_group[grp].append(_bounds_to_corners(w0, w1))
+                    self._part_inv_local_tfs[grp].append(None)
+                    self._part_n_faces[grp].append(entry.n_faces)
+                    corners_by_group[grp].append(entry.local_corners)
+                    obb_c_by_group[grp].append(entry.obb_center_local)
+                    obb_axes_by_group[grp].append(entry.obb_axes_local)
+                    obb_h_by_group[grp].append(entry.obb_h_local)
 
             self._world_mins: dict[GroupName, np.ndarray] = {}
             self._world_maxs: dict[GroupName, np.ndarray] = {}
             self._local_corners: dict[GroupName, np.ndarray] = {}
+            self._obb_c_cad: dict[GroupName, np.ndarray] = {}
+            self._obb_axes_cad: dict[GroupName, np.ndarray] = {}
+            self._obb_h: dict[GroupName, np.ndarray] = {}
             for grp in ("static", "elevator", "arm"):
                 if mins_by_group[grp]:
                     self._world_mins[grp] = np.vstack(mins_by_group[grp])
                     self._world_maxs[grp] = np.vstack(maxs_by_group[grp])
                     self._local_corners[grp] = np.stack(corners_by_group[grp], axis=0)
+                    self._obb_c_cad[grp] = np.vstack(obb_c_by_group[grp])
+                    self._obb_axes_cad[grp] = np.stack(obb_axes_by_group[grp], axis=0)
+                    self._obb_h[grp] = np.vstack(obb_h_by_group[grp])
                 else:
                     self._world_mins[grp] = np.empty((0, 3), dtype=np.float64)
                     self._world_maxs[grp] = np.empty((0, 3), dtype=np.float64)
                     self._local_corners[grp] = np.empty((0, 8, 3), dtype=np.float64)
+                    self._obb_c_cad[grp] = np.empty((0, 3), dtype=np.float64)
+                    self._obb_axes_cad[grp] = np.empty((0, 3, 3), dtype=np.float64)
+                    self._obb_h[grp] = np.empty((0, 3), dtype=np.float64)
 
-        # Fresh per-engine FCL CollisionObject wrappers (lazy-populated on demand).
+        # Fresh per-engine FCL CollisionObject wrappers & cached rotation state (lazy-populated).
         self._col_objs: dict[GroupName, list[fcl.CollisionObject | None]] = {
             g: [None] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
         }
         self._dist_objs: dict[GroupName, list[fcl.CollisionObject | None]] = {
             g: [None] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
         }
-        self._col_seq: dict[GroupName, list[int]] = {
+        self._proxy_objs: dict[GroupName, list[fcl.CollisionObject | None]] = {
+            g: [None] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
+        }
+        self._col_rot_seq: dict[GroupName, list[int]] = {
             g: [-1] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
         }
-        self._dist_seq: dict[GroupName, list[int]] = {
+        self._col_tf_seq: dict[GroupName, list[int]] = {
             g: [-1] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
+        }
+        self._dist_rot_seq: dict[GroupName, list[int]] = {
+            g: [-1] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
+        }
+        self._dist_tf_seq: dict[GroupName, list[int]] = {
+            g: [-1] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
+        }
+        self._proxy_rot_seq: dict[GroupName, list[int]] = {
+            g: [-1] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
+        }
+        self._proxy_tf_seq: dict[GroupName, list[int]] = {
+            g: [-1] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
+        }
+        self._part_rot_seq: dict[GroupName, list[int]] = {
+            g: [-1] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
+        }
+        self._cached_rot: dict[GroupName, list[np.ndarray | None]] = {
+            g: [None] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
+        }
+        self._cached_base_t: dict[GroupName, list[np.ndarray | None]] = {
+            g: [None] * len(self._parts_by_group[g]) for g in ("static", "elevator", "arm")
         }
 
         # Precompute (N_a, N_b) ignore masks so inner loops never run fnmatch.
@@ -476,9 +789,14 @@ class CollisionEngine:
             "part_names": self._part_names,
             "part_geom_keys": self._part_geom_keys,
             "part_local_tfs": self._part_local_tfs,
+            "part_inv_local_tfs": self._part_inv_local_tfs,
+            "part_n_faces": self._part_n_faces,
             "world_mins": self._world_mins,
             "world_maxs": self._world_maxs,
             "local_corners": self._local_corners,
+            "obb_c_cad": self._obb_c_cad,
+            "obb_axes_cad": self._obb_axes_cad,
+            "obb_h": self._obb_h,
             "geom_cache": self._geom_cache,
         }
         return CollisionEngine(
@@ -495,6 +813,22 @@ class CollisionEngine:
     @property
     def active_part_counts(self) -> dict[str, int]:
         return {g: len(ps) for g, ps in self._parts_by_group.items()}
+
+    def _ensure_proxy_geom(self, gkey: int) -> _SharedGeomEntry:
+        entry = self._geom_cache[gkey]
+        if entry.proxy_bvh is None:
+            assert entry.local_min is not None and entry.local_max is not None
+            if entry.n_faces >= 32:
+                bvh, h, center = _build_dop26_proxy(entry.mesh, entry.local_min, entry.local_max)
+            else:
+                bvh, center = _build_box_proxy_bvh(entry.local_min, entry.local_max)
+                h = None
+            with _BASE_GEOM_LOCK:
+                if entry.proxy_bvh is None:
+                    entry.proxy_bvh = bvh
+                    entry.proxy_h = h
+                    entry.proxy_center = center
+        return entry
 
     def _ensure_col_geom(self, gkey: int) -> _SharedGeomEntry:
         entry = self._geom_cache[gkey]
@@ -524,9 +858,8 @@ class CollisionEngine:
         *,
         need_dist: bool = False,
     ) -> None:
-        """Build FCL BVH/Convex geometries in parent (threaded when large) before fork()."""
-        keys_col: set[int] = set()
-        keys_dist: set[int] = set()
+        """Warm FCL geometries sequentially in parent before fork() (python-fcl holds the GIL)."""
+        seen_keys: set[int] = set()
         for grp in ("static", "elevator", "arm"):
             idxs = (
                 range(len(self._parts_by_group[grp]))
@@ -536,134 +869,260 @@ class CollisionEngine:
             gkeys = self._part_geom_keys[grp]
             for i in idxs:
                 gk = gkeys[i]
+                if gk in seen_keys:
+                    continue
+                seen_keys.add(gk)
                 entry = self._geom_cache[gk]
-                if entry.col_geom is None:
-                    keys_col.add(gk)
-                if need_dist and entry.dist_geom is None:
-                    keys_dist.add(gk)
-
-        to_build_col = [self._geom_cache[gk] for gk in keys_col]
-        if len(to_build_col) >= 8:
-            def _build_col(entry: _SharedGeomEntry) -> tuple[bool, Any]:
-                is_c = _is_mesh_convex(entry.mesh)
-                geom = _mesh_to_convex(entry.mesh) if is_c else _mesh_to_bvh(entry.mesh)
-                return is_c, geom
-
-            n_threads = min(8, os.cpu_count() or 4, len(to_build_col))
-            with ThreadPoolExecutor(max_workers=n_threads) as pool:
-                built = list(pool.map(_build_col, to_build_col))
-            with _BASE_GEOM_LOCK:
-                for entry, (is_c, geom) in zip(to_build_col, built):
-                    if entry.col_geom is None:
-                        entry.is_convex = is_c
-                        entry.col_geom = geom
-                        if not is_c:
-                            entry.dist_geom = geom
-        else:
-            for gk in keys_col:
                 self._ensure_col_geom(gk)
-
-        if need_dist:
-            rem_dist = [
-                self._geom_cache[gk]
-                for gk in keys_dist
-                if self._geom_cache[gk].dist_geom is None
-            ]
-            if len(rem_dist) >= 8:
-                n_threads = min(8, os.cpu_count() or 4, len(rem_dist))
-                with ThreadPoolExecutor(max_workers=n_threads) as pool:
-                    bvhs = list(pool.map(lambda e: _mesh_to_bvh(e.mesh), rem_dist))
-                with _BASE_GEOM_LOCK:
-                    for entry, bvh in zip(rem_dist, bvhs):
-                        if entry.dist_geom is None:
-                            entry.dist_geom = bvh
-            else:
-                for entry in rem_dist:
-                    if entry.dist_geom is None:
-                        bvh = _mesh_to_bvh(entry.mesh)
-                        with _BASE_GEOM_LOCK:
-                            if entry.dist_geom is None:
-                                entry.dist_geom = bvh
-
-        # Pre-instantiate CollisionObjects for static parts (fixed forever) and requested parts.
-        for grp in ("static", "elevator", "arm"):
-            idxs = (
-                range(len(self._parts_by_group[grp]))
-                if group_indices is None
-                else group_indices.get(grp, ())
-            )
-            for i in idxs:
-                self._get_col_obj(grp, i)
                 if need_dist:
-                    self._get_dist_obj(grp, i)
+                    if entry.n_faces >= _PROXY_HEAVY_FACE_THRESHOLD:
+                        self._ensure_proxy_geom(gk)
+                    else:
+                        self._ensure_dist_geom(gk)
+
+    def _ensure_part_rot_cache(self, group: GroupName, idx: int) -> tuple[np.ndarray, np.ndarray]:
+        rseq = self._group_rot_seq[group]
+        if self._part_rot_seq[group][idx] != rseq:
+            gtf = self._group_transforms[group]
+            gr = gtf[:3, :3]
+            ltf = self._part_local_tfs[group][idx]
+            if ltf is None:
+                rot = gr
+                base_t = np.zeros(3, dtype=np.float64)
+            else:
+                rot = gr @ ltf[:3, :3]
+                base_t = gr @ ltf[:3, 3]
+            self._cached_rot[group][idx] = rot
+            self._cached_base_t[group][idx] = base_t
+            self._part_rot_seq[group][idx] = rseq
+            return rot, base_t
+        return self._cached_rot[group][idx], self._cached_base_t[group][idx]  # type: ignore[return-value]
 
     def _make_fcl_transform(self, group: GroupName, idx: int) -> fcl.Transform:
-        gtf = self._group_transforms[group]
-        ltf = self._part_local_tfs[group][idx]
-        if ltf is None:
-            return fcl.Transform(gtf[:3, :3], gtf[:3, 3])
-        tot = gtf @ ltf
-        return fcl.Transform(tot[:3, :3], tot[:3, 3])
+        rot, base_t = self._ensure_part_rot_cache(group, idx)
+        gt = self._group_transforms[group][:3, 3]
+        return fcl.Transform(rot, base_t + gt)
 
-    def _apply_fcl_transform(self, obj: fcl.CollisionObject, group: GroupName, idx: int) -> None:
-        gtf = self._group_transforms[group]
-        ltf = self._part_local_tfs[group][idx]
-        if ltf is None:
-            obj.setRotation(gtf[:3, :3])
-            obj.setTranslation(gtf[:3, 3])
-        else:
-            tot = gtf @ ltf
-            obj.setRotation(tot[:3, :3])
-            obj.setTranslation(tot[:3, 3])
+    def _sync_obj_transform(
+        self,
+        obj: fcl.CollisionObject,
+        group: GroupName,
+        idx: int,
+        rot_seq_list: list[int],
+        tf_seq_list: list[int],
+    ) -> None:
+        rseq = self._group_rot_seq[group]
+        tseq = self._group_tf_seq[group]
+        rot, base_t = self._ensure_part_rot_cache(group, idx)
+        if rot_seq_list[idx] != rseq:
+            obj.setRotation(rot)
+            rot_seq_list[idx] = rseq
+        obj.setTranslation(base_t + self._group_transforms[group][:3, 3])
+        tf_seq_list[idx] = tseq
+
+    def _get_proxy_obj(self, group: GroupName, idx: int) -> tuple[fcl.CollisionObject, _SharedGeomEntry]:
+        entry = self._ensure_proxy_geom(self._part_geom_keys[group][idx])
+        pobj = self._proxy_objs[group][idx]
+        tseq = self._group_tf_seq[group]
+        if pobj is None:
+            pobj = fcl.CollisionObject(entry.proxy_bvh, self._make_fcl_transform(group, idx))
+            self._proxy_objs[group][idx] = pobj
+            self._proxy_rot_seq[group][idx] = self._group_rot_seq[group]
+            self._proxy_tf_seq[group][idx] = tseq
+            return pobj, entry
+        if self._proxy_tf_seq[group][idx] != tseq:
+            self._sync_obj_transform(
+                pobj, group, idx, self._proxy_rot_seq[group], self._proxy_tf_seq[group]
+            )
+        return pobj, entry
 
     def _get_col_obj(self, group: GroupName, idx: int) -> fcl.CollisionObject:
         obj = self._col_objs[group][idx]
-        seq = self._group_seq[group]
+        tseq = self._group_tf_seq[group]
         if obj is None:
             entry = self._ensure_col_geom(self._part_geom_keys[group][idx])
             obj = fcl.CollisionObject(entry.col_geom, self._make_fcl_transform(group, idx))
+            rseq = self._group_rot_seq[group]
             self._col_objs[group][idx] = obj
+            self._col_rot_seq[group][idx] = rseq
+            self._col_tf_seq[group][idx] = tseq
             if not entry.is_convex:
                 self._dist_objs[group][idx] = obj
-                self._dist_seq[group][idx] = seq
-            self._col_seq[group][idx] = seq
+                self._dist_rot_seq[group][idx] = rseq
+                self._dist_tf_seq[group][idx] = tseq
             return obj
-        if self._col_seq[group][idx] != seq:
-            self._apply_fcl_transform(obj, group, idx)
-            self._col_seq[group][idx] = seq
+        if self._col_tf_seq[group][idx] != tseq:
+            self._sync_obj_transform(
+                obj, group, idx, self._col_rot_seq[group], self._col_tf_seq[group]
+            )
             if self._dist_objs[group][idx] is obj:
-                self._dist_seq[group][idx] = seq
+                self._dist_rot_seq[group][idx] = self._col_rot_seq[group][idx]
+                self._dist_tf_seq[group][idx] = tseq
         return obj
 
     def _get_dist_obj(self, group: GroupName, idx: int) -> fcl.CollisionObject:
         dobj = self._dist_objs[group][idx]
-        seq = self._group_seq[group]
+        tseq = self._group_tf_seq[group]
         if dobj is None:
             entry = self._ensure_dist_geom(self._part_geom_keys[group][idx])
             if not entry.is_convex:
                 cobj = self._get_col_obj(group, idx)
                 self._dist_objs[group][idx] = cobj
-                self._dist_seq[group][idx] = seq
+                self._dist_rot_seq[group][idx] = self._col_rot_seq[group][idx]
+                self._dist_tf_seq[group][idx] = tseq
                 return cobj
             dobj = fcl.CollisionObject(entry.dist_geom, self._make_fcl_transform(group, idx))
             self._dist_objs[group][idx] = dobj
-            self._dist_seq[group][idx] = seq
+            self._dist_rot_seq[group][idx] = self._group_rot_seq[group]
+            self._dist_tf_seq[group][idx] = tseq
             return dobj
-        if self._dist_seq[group][idx] != seq:
-            self._apply_fcl_transform(dobj, group, idx)
-            self._dist_seq[group][idx] = seq
+        if self._dist_tf_seq[group][idx] != tseq:
+            self._sync_obj_transform(
+                dobj, group, idx, self._dist_rot_seq[group], self._dist_tf_seq[group]
+            )
             if self._col_objs[group][idx] is dobj:
-                self._col_seq[group][idx] = seq
+                self._col_rot_seq[group][idx] = self._dist_rot_seq[group][idx]
+                self._col_tf_seq[group][idx] = tseq
         return dobj
 
     def _set_group_transform(self, group: GroupName, transform: np.ndarray) -> None:
-        self._group_transforms[group] = transform
-        self._group_seq[group] += 1
+        cur = self._group_transforms[group]
+        cur[:, :] = transform
+        self._group_rot_seq[group] += 1
+        self._group_tf_seq[group] += 1
+
+    def _update_group_translation(self, group: GroupName, translation: np.ndarray) -> None:
+        """Fast path when only a group's world translation changes (e.g. prismatic slider step)."""
+        self._group_transforms[group][:3, 3] = translation
+        self._group_tf_seq[group] += 1
 
     def _group_aabbs(self, group: GroupName) -> tuple[np.ndarray, np.ndarray]:
         if group == "static":
             return self._world_mins["static"], self._world_maxs["static"]
         return _transform_corners_batch(self._local_corners[group], self._group_transforms[group])
+
+    def _obb_lower_bounds_d2(
+        self,
+        group_a: GroupName,
+        ii: np.ndarray,
+        group_b: GroupName,
+        jj: np.ndarray,
+    ) -> np.ndarray:
+        """Exact vectorized dual-frame OBB squared Euclidean distance lower bound for `(ii, jj)` pairs."""
+        gtf_a = self._group_transforms[group_a]
+        gtf_b = self._group_transforms[group_b]
+        ra, ta = gtf_a[:3, :3], gtf_a[:3, 3]
+        rb, tb = gtf_b[:3, :3], gtf_b[:3, 3]
+
+        ca = (self._obb_c_cad[group_a][ii] @ ra.T) + ta
+        cb = (self._obb_c_cad[group_b][jj] @ rb.T) + tb
+        ua = self._obb_axes_cad[group_a][ii] @ ra.T
+        ub = self._obb_axes_cad[group_b][jj] @ rb.T
+        ha = self._obb_h[group_a][ii]
+        hb = self._obb_h[group_b][jj]
+
+        d = cb - ca
+        abs_c = np.abs(np.einsum("kij,klj->kil", ua, ub))
+
+        da = np.abs(np.einsum("kij,kj->ki", ua, d))
+        rb_in_a = np.einsum("kil,kl->ki", abs_c, hb)
+        gap_a = np.maximum(0.0, da - ha - rb_in_a - 1e-9)
+        d2_a = np.einsum("ki,ki->k", gap_a, gap_a)
+
+        db = np.abs(np.einsum("klj,kj->kl", ub, d))
+        ra_in_b = np.einsum("kil,ki->kl", abs_c, ha)
+        gap_b = np.maximum(0.0, db - hb - ra_in_b - 1e-9)
+        d2_b = np.einsum("kl,kl->k", gap_b, gap_b)
+
+        return np.maximum(d2_a, d2_b)
+
+    def _proxy_center_world(self, group: GroupName, idx: int, entry: _SharedGeomEntry) -> np.ndarray:
+        assert entry.proxy_center is not None
+        rot, base_t = self._ensure_part_rot_cache(group, idx)
+        return (rot @ entry.proxy_center) + base_t + self._group_transforms[group][:3, 3]
+
+    def _world_point_in_proxy(
+        self, pt_world: np.ndarray, group: GroupName, idx: int, entry: _SharedGeomEntry
+    ) -> bool:
+        gtf = self._group_transforms[group]
+        # Group transforms from TwoDofKinematics are always pure rigid SE(3).
+        p_cad = gtf[:3, :3].T @ (pt_world - gtf[:3, 3])
+        inv_ltf = self._part_inv_local_tfs[group][idx]
+        p_loc = (inv_ltf[:3, :3] @ p_cad + inv_ltf[:3, 3]) if inv_ltf is not None else p_cad
+        b0 = entry.local_min
+        b1 = entry.local_max
+        assert b0 is not None and b1 is not None
+        px, py, pz = float(p_loc[0]), float(p_loc[1]), float(p_loc[2])
+        if (
+            px < float(b0[0]) - 2e-5
+            or px > float(b1[0]) + 2e-5
+            or py < float(b0[1]) - 2e-5
+            or py > float(b1[1]) + 2e-5
+            or pz < float(b0[2]) - 2e-5
+            or pz > float(b1[2]) + 2e-5
+        ):
+            return False
+        if entry.proxy_h is not None:
+            return bool(((_DOP26_DIRS @ p_loc) <= (entry.proxy_h + 1e-6)).all())
+        return True
+
+    def _proxies_enclosed(
+        self,
+        group_a: GroupName,
+        ia: int,
+        entry_a: _SharedGeomEntry,
+        group_b: GroupName,
+        jb: int,
+        entry_b: _SharedGeomEntry,
+    ) -> bool:
+        cb_w = self._proxy_center_world(group_b, jb, entry_b)
+        if self._world_point_in_proxy(cb_w, group_a, ia, entry_a):
+            return True
+        ca_w = self._proxy_center_world(group_a, ia, entry_a)
+        return self._world_point_in_proxy(ca_w, group_b, jb, entry_b)
+
+    def _collide_pair_exact(
+        self, group_a: GroupName, ia: int, group_b: GroupName, jb: int
+    ) -> bool:
+        """Exact FCL collision check (FCL BVH/Convex root pruning is already O(1) in C++)."""
+        return (
+            fcl.collide(
+                self._get_col_obj(group_a, ia),
+                self._get_col_obj(group_b, jb),
+                self._creq,
+                fcl.CollisionResult(),
+            )
+            > 0
+        )
+
+    def _distance_pair_with_ub(
+        self,
+        group_a: GroupName,
+        ia: int,
+        group_b: GroupName,
+        jb: int,
+        best_dist: float,
+    ) -> float | None:
+        """Exact Euclidean distance if `< best_dist`, else `None` (pruned by 26-DOP lower bound)."""
+        if (
+            self._part_n_faces[group_a][ia] >= _PROXY_HEAVY_FACE_THRESHOLD
+            or self._part_n_faces[group_b][jb] >= _PROXY_HEAVY_FACE_THRESHOLD
+        ):
+            pobj_a, ea = self._get_proxy_obj(group_a, ia)
+            pobj_b, eb = self._get_proxy_obj(group_b, jb)
+            if not self._proxies_enclosed(group_a, ia, ea, group_b, jb, eb):
+                dp = fcl.distance(pobj_a, pobj_b, self._dreq, fcl.DistanceResult())
+                if max(0.0, float(dp) - 1e-7) >= best_dist:
+                    return None
+        dres = fcl.DistanceResult()
+        fcl.distance(
+            self._get_dist_obj(group_a, ia),
+            self._get_dist_obj(group_b, jb),
+            self._dreq,
+            dres,
+        )
+        dv = max(0.0, float(dres.min_distance))
+        return dv if dv < best_dist else None
 
     def _check_part_pair_arrays(
         self,
@@ -678,8 +1137,9 @@ class CollisionEngine:
         upper_bound_m: float = float("inf"),
         b_indices: np.ndarray | None = None,
         stop_on_below_ub: bool = False,
+        hint_box: list[tuple[int, int] | None] | None = None,
     ) -> tuple[bool, float | None, list[tuple[str, str]], tuple[str, str] | None]:
-        """Exact vectorized part-pair AABB overlap + branch-and-bound distance check."""
+        """Exact vectorized AABB -> Dual-Frame OBB -> 26-DOP Proxy -> FCL branch-and-bound check."""
         na = len(a_mins)
         nb_sub = len(b_mins)
         if na == 0 or nb_sub == 0 or self._all_ignored.get((group_a, group_b), False):
@@ -688,14 +1148,16 @@ class CollisionEngine:
         mask = self._allowed_masks.get((group_a, group_b))
         if mask is not None and b_indices is not None:
             mask = mask[:, b_indices]
-        dist_mask = self._dist_allowed_masks.get((group_a, group_b))
-        if dist_mask is not None and b_indices is not None:
-            dist_mask = dist_mask[:, b_indices]
+        dist_mask_full = self._dist_allowed_masks.get((group_a, group_b))
+        dist_mask = (
+            dist_mask_full[:, b_indices]
+            if (dist_mask_full is not None and b_indices is not None)
+            else dist_mask_full
+        )
         dist_all_ign = self._dist_all_ignored.get((group_a, group_b), False)
 
         names_a = self._part_names[group_a]
         names_b = self._part_names[group_b]
-        creq = self._creq
 
         if not compute_clearance or dist_all_ign:
             ov = (
@@ -712,11 +1174,17 @@ class CollisionEngine:
             if len(ii) == 0:
                 return False, None, [], None
 
+            jj = b_indices[jj_local] if b_indices is not None else jj_local
+            obb_d2 = self._obb_lower_bounds_d2(group_a, ii, group_b, jj)
+            keep = np.flatnonzero(obb_d2 == 0.0)
+            if len(keep) == 0:
+                return False, None, [], None
+
             cols: list[tuple[str, str]] = []
-            for i, jl in zip(ii.tolist(), jj_local.tolist()):
-                j = int(b_indices[jl]) if b_indices is not None else jl
-                cres = fcl.CollisionResult()
-                if fcl.collide(self._get_col_obj(group_a, i), self._get_col_obj(group_b, j), creq, cres) > 0:
+            for k in keep.tolist():
+                i = int(ii[k])
+                j = int(jj[k])
+                if self._collide_pair_exact(group_a, i, group_b, j):
                     cols.append((names_a[i], names_b[j]))
             if cols:
                 cols.sort()
@@ -731,49 +1199,89 @@ class CollisionEngine:
         d2 = np.einsum("ijk,ijk->ij", dx, dx)
         d2_col = np.where(mask, d2, np.inf) if mask is not None else d2
 
-        # 1) Exact collision check on overlapping AABB pairs
+        # 1) Exact collision check on overlapping AABB pairs (with Dual-Frame OBB + 26-DOP pruning)
         ii, jj_local = np.nonzero(d2_col == 0.0)
         if len(ii) > 0:
-            cols = []
-            for i, jl in zip(ii.tolist(), jj_local.tolist()):
-                j = int(b_indices[jl]) if b_indices is not None else jl
-                cres = fcl.CollisionResult()
-                if fcl.collide(self._get_col_obj(group_a, i), self._get_col_obj(group_b, j), creq, cres) > 0:
-                    cols.append((names_a[i], names_b[j]))
-            if cols:
-                cols.sort()
-                return True, 0.0, cols, cols[0]
+            jj = b_indices[jj_local] if b_indices is not None else jj_local
+            obb_d2 = self._obb_lower_bounds_d2(group_a, ii, group_b, jj)
+            keep = np.flatnonzero(obb_d2 == 0.0)
+            if len(keep) > 0:
+                cols = []
+                for k in keep.tolist():
+                    i = int(ii[k])
+                    j = int(jj[k])
+                    if self._collide_pair_exact(group_a, i, group_b, j):
+                        cols.append((names_a[i], names_b[j]))
+                if cols:
+                    cols.sort()
+                    return True, 0.0, cols, cols[0]
 
         # 2) Exact branch-and-bound distance over pairs tighter than upper_bound_m
-        d2_dist = np.where(dist_mask, d2, np.inf) if dist_mask is not None else d2
-        ub2 = upper_bound_m * upper_bound_m
-        ci, cj_local = np.nonzero(d2_dist < ub2)
-        if len(ci) == 0:
-            return False, None, [], None
-
-        c_d2 = d2_dist[ci, cj_local]
-        order = np.argsort(c_d2)
         best_dist = upper_bound_m
-        best_d2 = ub2
+        best_d2 = best_dist * best_dist
         best_pair: tuple[str, str] | None = None
-        dreq = self._dreq
+        best_ij: tuple[int, int] | None = None
+        tested_hint: tuple[int, int] | None = None
+
+        # Spatial-coherence warm start: evaluate previous cell's closest pair FIRST to drop `best_dist`
+        # from +inf down to a tight exact upper bound in 1 FCL call before scanning all candidates!
+        if hint_box is not None and hint_box[0] is not None and not stop_on_below_ub:
+            hi, hj = hint_box[0]
+            if 0 <= hi < na and 0 <= hj < len(names_b):
+                if dist_mask_full is None or bool(dist_mask_full[hi, hj]):
+                    dv_h = self._distance_pair_with_ub(group_a, hi, group_b, hj, best_dist)
+                    tested_hint = (hi, hj)
+                    if dv_h is not None:
+                        best_dist = dv_h
+                        best_d2 = dv_h * dv_h
+                        best_pair = (names_a[hi], names_b[hj])
+                        best_ij = (hi, hj)
+
+        d2_dist = np.where(dist_mask, d2, np.inf) if dist_mask is not None else d2
+        ci, cj_local = np.nonzero(d2_dist < best_d2)
+        if len(ci) == 0:
+            if hint_box is not None and best_ij is not None:
+                hint_box[0] = best_ij
+            if best_pair is None:
+                return False, None, [], None
+            return False, best_dist, [], best_pair
+
+        cj = b_indices[cj_local] if b_indices is not None else cj_local
+        c_d2 = np.maximum(
+            d2_dist[ci, cj_local],
+            self._obb_lower_bounds_d2(group_a, ci, group_b, cj),
+        )
+        keep_d = np.flatnonzero(c_d2 < best_d2)
+        if len(keep_d) == 0:
+            if hint_box is not None and best_ij is not None:
+                hint_box[0] = best_ij
+            if best_pair is None:
+                return False, None, [], None
+            return False, best_dist, [], best_pair
+
+        ci = ci[keep_d]
+        cj = cj[keep_d]
+        c_d2 = c_d2[keep_d]
+        order = np.argsort(c_d2)
 
         for idx in order.tolist():
             if float(c_d2[idx]) >= best_d2:
                 break
             i = int(ci[idx])
-            jl = int(cj_local[idx])
-            j = int(b_indices[jl]) if b_indices is not None else jl
-            dres = fcl.DistanceResult()
-            fcl.distance(self._get_dist_obj(group_a, i), self._get_dist_obj(group_b, j), dreq, dres)
-            dv = max(0.0, float(dres.min_distance))
-            if dv < best_dist:
+            j = int(cj[idx])
+            if tested_hint is not None and i == tested_hint[0] and j == tested_hint[1]:
+                continue
+            dv = self._distance_pair_with_ub(group_a, i, group_b, j, best_dist)
+            if dv is not None:
                 best_dist = dv
                 best_d2 = dv * dv
                 best_pair = (names_a[i], names_b[j])
+                best_ij = (i, j)
                 if stop_on_below_ub and dv < upper_bound_m:
                     return False, best_dist, [], best_pair
 
+        if hint_box is not None and best_ij is not None:
+            hint_box[0] = best_ij
         if best_pair is None:
             return False, None, [], None
         return False, best_dist, [], best_pair
@@ -928,14 +1436,11 @@ class CollisionEngine:
                 return []
 
         # Exact FCL distance filter across all n poses on the remaining joint-adjacent candidates
-        dreq = self._dreq
         for k in range(n):
             set_pose_fn(k)
             next_alive = []
             for i, j in alive:
-                dres = fcl.DistanceResult()
-                fcl.distance(self._get_dist_obj(group_a, i), self._get_dist_obj(group_b, j), dreq, dres)
-                if max(0.0, float(dres.min_distance)) < margin_m:
+                if self._distance_pair_with_ub(group_a, i, group_b, j, margin_m) is not None:
                     next_alive.append((i, j))
             alive = next_alive
             if not alive:
@@ -1006,9 +1511,7 @@ class CollisionEngine:
                 set_pose_fn(ix, it)
                 fcl_alive: list[tuple[int, int]] = []
                 for i, j in alive:
-                    dres = fcl.DistanceResult()
-                    fcl.distance(self._get_dist_obj(group_a, i), self._get_dist_obj(group_b, j), dreq, dres)
-                    if max(0.0, float(dres.min_distance)) < margin_m:
+                    if self._distance_pair_with_ub(group_a, i, group_b, j, margin_m) is not None:
                         fcl_alive.append((i, j))
                 alive = fcl_alive
                 if not alive:
@@ -1059,15 +1562,24 @@ class CollisionEngine:
         need_dist = compute_clearance or margin_only
         base_ub = clearance_margin_m if margin_only else float("inf")
 
+        use_angle_major = is_serial and self.check_arm_vs_static and is_j1_prismatic
+        par_dim = nt if (use_angle_major and len(self._local_corners["arm"]) > 0 and len(self._world_mins["static"]) > 0) else nx
         if workers is None:
             cpu_cnt = os.cpu_count() or 1
-            n_workers = min(cpu_cnt, 12, nx) if (os.name == "posix" and total >= 400 and nx >= 4) else 1
+            n_workers = (
+                min(cpu_cnt, 12, par_dim)
+                if (os.name == "posix" and total >= 400 and par_dim >= 4)
+                else 1
+            )
         else:
-            n_workers = max(1, min(workers, nx))
+            n_workers = max(1, min(workers, par_dim))
         n_workers_1d = min(os.cpu_count() or 1, 12) if (workers is None and os.name == "posix") else (workers or 1)
 
-        t1s = [self.kinematics.link1_transform(float(x)) for x in xs]
-        t2s = [self.kinematics.link2_local_transform(float(th)) for th in thetas]
+        t1s_arr = self.kinematics.link1_transforms_batch(xs)
+        t2s_arr = self.kinematics.link2_local_transforms_batch(thetas)
+        t1s = [t1s_arr[i] for i in range(nx)]
+        t2s = [t2s_arr[i] for i in range(nt)]
+        shifts = np.ascontiguousarray(t1s_arr[:, :3, 3])
 
         arm_corners_local = self._local_corners["arm"]
         elev_corners_local = self._local_corners["elevator"]
@@ -1076,22 +1588,20 @@ class CollisionEngine:
         elev_mins_0 = self._world_mins["elevator"]
         elev_maxs_0 = self._world_maxs["elevator"]
 
-        # Precompute arm AABBs at joint1=0 for all nt joint2 angles
-        arm_b0_0: list[np.ndarray] = []
-        arm_b1_0: list[np.ndarray] = []
-        arm_u0_0 = np.empty((nt, 3), dtype=np.float64)
-        arm_u1_0 = np.empty((nt, 3), dtype=np.float64)
+        # Precompute arm AABBs at joint1=0 for all nt joint2 angles in one vectorized batch
         has_arm = len(arm_corners_local) > 0
-        for it, t2 in enumerate(t2s):
-            b0, b1 = _transform_corners_batch(arm_corners_local, t2)
-            arm_b0_0.append(b0)
-            arm_b1_0.append(b1)
-            if has_arm:
-                arm_u0_0[it] = b0.min(axis=0)
-                arm_u1_0[it] = b1.max(axis=0)
-            else:
-                arm_u0_0[it] = 0.0
-                arm_u1_0[it] = 0.0
+        if has_arm and nt > 0:
+            arm_b0_grid, arm_b1_grid = _transform_corners_grid(arm_corners_local, t2s_arr)
+            arm_b0_0 = [arm_b0_grid[it] for it in range(nt)]
+            arm_b1_0 = [arm_b1_grid[it] for it in range(nt)]
+            arm_u0_0 = arm_b0_grid.min(axis=1)
+            arm_u1_0 = arm_b1_grid.max(axis=1)
+        else:
+            empty_part_box = np.empty((0, 3), dtype=np.float64)
+            arm_b0_0 = [empty_part_box for _ in range(nt)]
+            arm_b1_0 = [empty_part_box for _ in range(nt)]
+            arm_u0_0 = np.zeros((nt, 3), dtype=np.float64)
+            arm_u1_0 = np.zeros((nt, 3), dtype=np.float64)
 
         # 0) Auto-exclude permanent joint-proximity pairs (< clearance_margin_m at 100% of poses)
         #    from distance/margin queries so pivot/rail clearances don't flag the entire C-space.
@@ -1215,6 +1725,8 @@ class CollisionEngine:
                         need_dist=True,
                     )
 
+                ae_hint: list[tuple[int, int] | None] = [None]
+
                 def _eval_ae(it: int) -> tuple[bool, float | None, list[tuple[str, str]], tuple[str, str] | None]:
                     self._set_group_transform("arm", t2s[it])
                     return self._check_part_pair_arrays(
@@ -1227,6 +1739,7 @@ class CollisionEngine:
                         compute_clearance=need_dist,
                         upper_bound_m=base_ub,
                         stop_on_below_ub=margin_only,
+                        hint_box=ae_hint,
                     )
 
                 arm_elev_cache = self._run_1d_eval(
@@ -1271,6 +1784,8 @@ class CollisionEngine:
                         need_dist=True,
                     )
 
+                as1d_hint: list[tuple[int, int] | None] = [None]
+
                 def _eval_as_1d(it: int) -> tuple[bool, float | None, list[tuple[str, str]], tuple[str, str] | None]:
                     self._set_group_transform("arm", t2s[it])
                     return self._check_part_pair_arrays(
@@ -1283,6 +1798,7 @@ class CollisionEngine:
                         compute_clearance=need_dist,
                         upper_bound_m=base_ub,
                         stop_on_below_ub=margin_only,
+                        hint_box=as1d_hint,
                     )
 
                 arm_static_1d_cache = self._run_1d_eval(
@@ -1308,6 +1824,8 @@ class CollisionEngine:
                     need_dist=True,
                 )
 
+            es_hint: list[tuple[int, int] | None] = [None]
+
             def _eval_es(ix: int) -> tuple[bool, float | None, list[tuple[str, str]], tuple[str, str] | None]:
                 t_e = t1s[ix]
                 self._set_group_transform("elevator", t_e)
@@ -1322,6 +1840,7 @@ class CollisionEngine:
                     compute_clearance=need_dist,
                     upper_bound_m=base_ub,
                     stop_on_below_ub=margin_only,
+                    hint_box=es_hint,
                 )
 
             elev_static_cache = self._run_1d_eval(
@@ -1454,6 +1973,349 @@ class CollisionEngine:
             else None
         )
 
+        es_has_any_pairs = any(bool(r[2]) for r in elev_static_cache)
+        sh_min = shifts.min(axis=0) if nx > 0 else np.zeros(3, dtype=np.float64)
+        sh_max = shifts.max(axis=0) if nx > 0 else np.zeros(3, dtype=np.float64)
+        mask_as = self._allowed_masks.get(("arm", "static"))
+        dist_mask_as = self._dist_allowed_masks.get(("arm", "static"))
+        dist_all_ign_as = self._dist_all_ignored.get(("arm", "static"), False)
+        names_arm = self._part_names["arm"]
+        names_stat = self._part_names["static"]
+        arm_obb_c = self._obb_c_cad["arm"]
+        stat_obb_c = self._obb_c_cad["static"]
+        arm_obb_axes = self._obb_axes_cad["arm"]
+        stat_obb_axes = self._obb_axes_cad["static"]
+        arm_obb_h = self._obb_h["arm"]
+        stat_obb_h = self._obb_h["static"]
+
+        def _column_swept_d2_tight(
+            b0_it: np.ndarray,
+            b1_it: np.ndarray,
+            r_t2: np.ndarray,
+            t2_trans: np.ndarray,
+            cand_i: np.ndarray,
+            cand_j: np.ndarray,
+        ) -> np.ndarray:
+            """Compute exact `(nx, M)` max(world-AABB, dual-frame OBB) squared lower bound across all `nx` heights."""
+            a0_m = b0_it[cand_i][None, :, :] + shifts[:, None, :]
+            a1_m = b1_it[cand_i][None, :, :] + shifts[:, None, :]
+            b0_m = stat_mins[cand_j][None, :, :]
+            b1_m = stat_maxs[cand_j][None, :, :]
+            dx_w = np.maximum(0.0, np.maximum(a0_m - b1_m, b0_m - a1_m))
+            d2_w = np.einsum("xmk,xmk->xm", dx_w, dx_w)
+
+            ca_0 = (arm_obb_c[cand_i] @ r_t2.T) + t2_trans
+            cb = stat_obb_c[cand_j]
+            ua = arm_obb_axes[cand_i] @ r_t2.T
+            ub_axes = stat_obb_axes[cand_j]
+            ha = arm_obb_h[cand_i]
+            hb = stat_obb_h[cand_j]
+
+            abs_c = np.abs(np.einsum("mij,mlj->mil", ua, ub_axes))
+            thresh_a = ha + np.einsum("mil,ml->mi", abs_c, hb) + 1e-9
+            thresh_b = hb + np.einsum("mil,mi->ml", abs_c, ha) + 1e-9
+
+            d0 = cb - ca_0
+            d0_a = np.einsum("mij,mj->mi", ua, d0)
+            sh_a = np.einsum("mij,xj->xmi", ua, shifts)
+            gap_a = np.maximum(0.0, np.abs(d0_a[None, :, :] - sh_a) - thresh_a[None, :, :])
+            d2_a = np.einsum("xmi,xmi->xm", gap_a, gap_a)
+
+            d0_b = np.einsum("mlj,mj->ml", ub_axes, d0)
+            sh_b = np.einsum("mlj,xj->xml", ub_axes, shifts)
+            gap_b = np.maximum(0.0, np.abs(d0_b[None, :, :] - sh_b) - thresh_b[None, :, :])
+            d2_b = np.einsum("xml,xml->xm", gap_b, gap_b)
+
+            return np.maximum(d2_w, np.maximum(d2_a, d2_b))
+
+        def _eval_col_prismatic(it: int) -> tuple[
+            int,
+            np.ndarray,
+            np.ndarray | None,
+            list[tuple[int, list[tuple[str, str]]]],
+            list[tuple[str, str] | None] | None,
+        ]:
+            """Angle-major column evaluator for `serial` + `prismatic` joint1.
+
+            Sweeps all `nx` elevator heights for fixed angle `it` using a single `(nx, M)` constant-rotation
+            AABB + Dual-Frame OBB lower-bound tensor and translation-only FCL updates.
+            """
+            ae_col, ae_dist, ae_pairs, ae_closest = arm_elev_cache[it]
+            ae_already_margin = margin_only and (ae_dist is not None and ae_dist < clearance_margin_m)
+            t2 = t2s[it]
+            r_t2 = t2[:3, :3]
+            t2_trans = t2[:3, 3]
+            b0_it = arm_b0_0[it]
+            b1_it = arm_b1_0[it]
+
+            col_col = np.zeros(nx, dtype=bool)
+            col_clr = np.full(nx, np.nan, dtype=np.float64) if need_dist else None
+            col_sparse_pairs: list[tuple[int, list[tuple[str, str]]]] = []
+            col_closest: list[tuple[str, str] | None] | None = (
+                [None] * nx if need_dist else None
+            )
+
+            if not compute_clearance:
+                pad = clearance_margin_m if (margin_only and not dist_all_ign_as) else 0.0
+                sw0 = (b0_it + sh_min) - pad
+                sw1 = (b1_it + sh_max) + pad
+                sw_ov = (
+                    (sw0[:, 0:1] <= stat_maxs[:, 0])
+                    & (stat_mins[:, 0] <= sw1[:, 0:1])
+                    & (sw0[:, 1:2] <= stat_maxs[:, 1])
+                    & (stat_mins[:, 1] <= sw1[:, 1:2])
+                    & (sw0[:, 2:3] <= stat_maxs[:, 2])
+                    & (stat_mins[:, 2] <= sw1[:, 2:3])
+                )
+                if mask_as is not None:
+                    sw_ov &= mask_as
+                cand_i, cand_j = np.nonzero(sw_ov)
+                n_cand = len(cand_i)
+
+                if n_cand == 0:
+                    if ae_pairs or es_has_any_pairs or need_dist:
+                        for ix in range(nx):
+                            _, es_dist, es_pairs, es_closest = elev_static_cache[ix]
+                            if ae_pairs or es_pairs:
+                                pose_pairs = list(ae_pairs) + list(es_pairs)
+                                col_col[ix] = True
+                                col_sparse_pairs.append((ix, pose_pairs))
+                                if col_clr is not None:
+                                    col_clr[ix] = 0.0
+                                if col_closest is not None:
+                                    col_closest[ix] = pose_pairs[0]
+                            elif col_clr is not None and col_closest is not None:
+                                best_d = ae_dist
+                                best_p = ae_closest
+                                if es_dist is not None and (best_d is None or es_dist < best_d):
+                                    best_d = es_dist
+                                    best_p = es_closest
+                                if best_d is not None:
+                                    col_clr[ix] = best_d
+                                    col_closest[ix] = best_p
+                    return it, col_col, col_clr, col_sparse_pairs, col_closest
+
+                d2_tight = _column_swept_d2_tight(b0_it, b1_it, r_t2, t2_trans, cand_i, cand_j)
+                col_cand_mask = d2_tight == 0.0
+                any_col_row = col_cand_mask.any(axis=1)
+
+                do_margin_dist = margin_only and not dist_all_ign_as and not ae_col and not ae_already_margin
+                if do_margin_dist:
+                    if dist_mask_as is not None:
+                        d_allow = dist_mask_as[cand_i, cand_j]
+                        d2_dist_m = np.where(d_allow[None, :], d2_tight, np.inf)
+                    else:
+                        d2_dist_m = d2_tight
+                    any_dist_row = (d2_dist_m < (base_ub * base_ub)).any(axis=1)
+                else:
+                    d2_dist_m = d2_tight
+                    any_dist_row = np.zeros(nx, dtype=bool)
+
+                if not bool(any_col_row.any()) and not bool(any_dist_row.any()):
+                    if ae_pairs or es_has_any_pairs or need_dist:
+                        for ix in range(nx):
+                            _, es_dist, es_pairs, es_closest = elev_static_cache[ix]
+                            if ae_pairs or es_pairs:
+                                pose_pairs = list(ae_pairs) + list(es_pairs)
+                                col_col[ix] = True
+                                col_sparse_pairs.append((ix, pose_pairs))
+                                if col_clr is not None:
+                                    col_clr[ix] = 0.0
+                                if col_closest is not None:
+                                    col_closest[ix] = pose_pairs[0]
+                            elif col_clr is not None and col_closest is not None:
+                                best_d = ae_dist
+                                best_p = ae_closest
+                                if es_dist is not None and (best_d is None or es_dist < best_d):
+                                    best_d = es_dist
+                                    best_p = es_closest
+                                if best_d is not None:
+                                    col_clr[ix] = best_d
+                                    col_closest[ix] = best_p
+                    return it, col_col, col_clr, col_sparse_pairs, col_closest
+
+                self._set_group_transform("arm", t2)
+                cand_i_list = cand_i.tolist()
+                cand_j_list = cand_j.tolist()
+                last_margin_m = -1
+
+                for ix in range(nx):
+                    es_col, es_dist, es_pairs, es_closest = elev_static_cache[ix]
+                    as_pairs: list[tuple[str, str]] = []
+                    as_dist: float | None = None
+                    as_closest: tuple[str, str] | None = None
+                    arm_translated = False
+
+                    if any_col_row[ix]:
+                        self._update_group_translation("arm", t2_trans + shifts[ix])
+                        arm_translated = True
+                        for m in np.flatnonzero(col_cand_mask[ix]).tolist():
+                            ia = cand_i_list[m]
+                            jb = cand_j_list[m]
+                            if self._collide_pair_exact("arm", ia, "static", jb):
+                                as_pairs.append((names_arm[ia], names_stat[jb]))
+                        if len(as_pairs) > 1:
+                            as_pairs.sort()
+
+                    if as_pairs or ae_pairs or es_pairs:
+                        pose_pairs = as_pairs + list(ae_pairs) + list(es_pairs)
+                        col_col[ix] = True
+                        col_sparse_pairs.append((ix, pose_pairs))
+                        if col_clr is not None:
+                            col_clr[ix] = 0.0
+                        if col_closest is not None:
+                            col_closest[ix] = pose_pairs[0]
+                        continue
+
+                    if do_margin_dist and any_dist_row[ix] and not es_col:
+                        es_already_margin = es_dist is not None and es_dist < clearance_margin_m
+                        if not es_already_margin:
+                            ub = base_ub
+                            if ae_dist is not None and ae_dist < ub:
+                                ub = ae_dist
+                            if es_dist is not None and es_dist < ub:
+                                ub = es_dist
+                            ub2 = ub * ub
+                            row_d2 = d2_dist_m[ix]
+                            if not arm_translated:
+                                self._update_group_translation("arm", t2_trans + shifts[ix])
+
+                            # Spatial-coherence 1-call short-circuit on previous row's margin-violating pair
+                            found_margin = False
+                            tested_m = -1
+                            if last_margin_m >= 0 and float(row_d2[last_margin_m]) < ub2:
+                                tested_m = last_margin_m
+                                ia = cand_i_list[tested_m]
+                                jb = cand_j_list[tested_m]
+                                dv = self._distance_pair_with_ub("arm", ia, "static", jb, ub)
+                                if dv is not None:
+                                    as_dist = dv
+                                    as_closest = (names_arm[ia], names_stat[jb])
+                                    found_margin = True
+
+                            if not found_margin:
+                                ms = np.flatnonzero(row_d2 < ub2)
+                                if len(ms) > 0:
+                                    order = ms[np.argsort(row_d2[ms])]
+                                    for m in order.tolist():
+                                        if m == tested_m:
+                                            continue
+                                        ia = cand_i_list[m]
+                                        jb = cand_j_list[m]
+                                        dv = self._distance_pair_with_ub("arm", ia, "static", jb, ub)
+                                        if dv is not None:
+                                            as_dist = dv
+                                            as_closest = (names_arm[ia], names_stat[jb])
+                                            last_margin_m = m
+                                            break
+
+                    if col_clr is not None:
+                        best_d = as_dist
+                        best_p = as_closest
+                        if ae_dist is not None and (best_d is None or ae_dist < best_d):
+                            best_d = ae_dist
+                            best_p = ae_closest
+                        if es_dist is not None and (best_d is None or es_dist < best_d):
+                            best_d = es_dist
+                            best_p = es_closest
+                        if best_d is not None:
+                            col_clr[ix] = best_d
+                            if col_closest is not None:
+                                col_closest[ix] = best_p
+
+                return it, col_col, col_clr, col_sparse_pairs, col_closest
+
+            # Exact clearance mode (`compute_clearance=True`):
+            # Warm-start with previous height's closest pair BEFORE union-AABB filtering so `ub` is tight!
+            u0_col = arm_u0_0[it] + shifts
+            u1_col = arm_u1_0[it] + shifts
+            self._set_group_transform("arm", t2)
+            col_hint: list[tuple[int, int] | None] = [None]
+            na_arm = len(names_arm)
+            nb_stat = len(names_stat)
+            for ix in range(nx):
+                es_col, es_dist, es_pairs, es_closest = elev_static_cache[ix]
+                need_clr = not (ae_col or es_col)
+                ub = base_ub
+                if need_clr:
+                    if ae_dist is not None and ae_dist < ub:
+                        ub = ae_dist
+                    if es_dist is not None and es_dist < ub:
+                        ub = es_dist
+
+                sh = shifts[ix]
+                self._update_group_translation("arm", t2_trans + sh)
+
+                seed_dist: float | None = None
+                seed_pair: tuple[str, str] | None = None
+                if need_clr and not dist_all_ign_as and col_hint[0] is not None:
+                    hi, hj = col_hint[0]
+                    if 0 <= hi < na_arm and 0 <= hj < nb_stat:
+                        if dist_mask_as is None or bool(dist_mask_as[hi, hj]):
+                            dv_seed = self._distance_pair_with_ub("arm", hi, "static", hj, ub)
+                            if dv_seed is not None:
+                                seed_dist = dv_seed
+                                seed_pair = (names_arm[hi], names_stat[hj])
+                                ub = dv_seed
+
+                u_dx = np.maximum(
+                    0.0,
+                    np.maximum(u0_col[ix] - stat_maxs, stat_mins - u1_col[ix]),
+                )
+                u_d2 = np.einsum("ij,ij->i", u_dx, u_dx)
+                if need_clr and np.isfinite(ub):
+                    # Include `<= 0.0` so overlapping static parts are ALWAYS checked for collision even if `ub == 0`!
+                    cand_j = np.flatnonzero((u_d2 < (ub * ub)) | (u_d2 == 0.0))
+                elif not need_clr:
+                    cand_j = np.flatnonzero(u_d2 == 0.0)
+                else:
+                    cand_j = None
+
+                if cand_j is not None and len(cand_j) == 0:
+                    as_col, as_dist, as_pairs, as_closest = False, seed_dist, [], seed_pair
+                else:
+                    s_b0 = stat_mins if cand_j is None else stat_mins[cand_j]
+                    s_b1 = stat_maxs if cand_j is None else stat_maxs[cand_j]
+                    as_col, as_dist, as_pairs, as_closest = self._check_part_pair_arrays(
+                        "arm",
+                        "static",
+                        b0_it + sh,
+                        b1_it + sh,
+                        s_b0,
+                        s_b1,
+                        compute_clearance=need_clr,
+                        upper_bound_m=ub,
+                        b_indices=cand_j,
+                        hint_box=col_hint,
+                    )
+                    if not as_col and as_dist is None and seed_dist is not None:
+                        as_dist = seed_dist
+                        as_closest = seed_pair
+
+                if as_pairs or ae_pairs or es_pairs:
+                    pose_pairs = list(as_pairs) + list(ae_pairs) + list(es_pairs)
+                    col_col[ix] = True
+                    col_sparse_pairs.append((ix, pose_pairs))
+                    if col_clr is not None:
+                        col_clr[ix] = 0.0
+                    if col_closest is not None:
+                        col_closest[ix] = pose_pairs[0]
+                elif col_clr is not None:
+                    best_d = as_dist
+                    best_p = as_closest
+                    if ae_dist is not None and (best_d is None or ae_dist < best_d):
+                        best_d = ae_dist
+                        best_p = ae_closest
+                    if es_dist is not None and (best_d is None or es_dist < best_d):
+                        best_d = es_dist
+                        best_p = es_closest
+                    if best_d is not None:
+                        col_clr[ix] = best_d
+                        if col_closest is not None:
+                            col_closest[ix] = best_p
+
+            return it, col_col, col_clr, col_sparse_pairs, col_closest
+
         def _eval_row(ix: int) -> tuple[
             int,
             np.ndarray,
@@ -1471,6 +2333,7 @@ class CollisionEngine:
             row_closest: list[tuple[str, str] | None] | None = (
                 [None for _ in range(nt)] if need_dist else None
             )
+            row_hint: list[tuple[int, int] | None] = [None]
 
             if is_serial and has_serial_as and is_j1_prismatic:
                 # Union AABB prefilter across all nt angles against all static parts at once!
@@ -1564,6 +2427,7 @@ class CollisionEngine:
                                         compute_clearance=need_clr,
                                         upper_bound_m=ub,
                                         b_indices=cand_j,
+                                        hint_box=row_hint,
                                     )
                         else:
                             t_arm = t_elev @ t2s[it]
@@ -1579,6 +2443,7 @@ class CollisionEngine:
                                 compute_clearance=need_clr,
                                 upper_bound_m=ub,
                                 stop_on_below_ub=margin_only,
+                                hint_box=row_hint,
                             )
                     else:
                         as_col, as_dist, as_pairs, as_closest = False, None, [], None
@@ -1607,12 +2472,13 @@ class CollisionEngine:
                             compute_clearance=need_clr,
                             upper_bound_m=ub,
                             stop_on_below_ub=margin_only,
+                            hint_box=row_hint,
                         )
                     else:
                         ae_col, ae_dist, ae_pairs, ae_closest = False, None, [], None
 
-                pose_pairs = list(as_pairs) + list(ae_pairs) + list(es_pairs)
-                if pose_pairs:
+                if as_pairs or ae_pairs or es_pairs:
+                    pose_pairs = list(as_pairs) + list(ae_pairs) + list(es_pairs)
                     row_col[it] = True
                     row_pairs[it] = pose_pairs
                     if row_clr is not None:
@@ -1640,6 +2506,30 @@ class CollisionEngine:
         done = 0
         pair_counts: Counter[tuple[str, str]] = Counter()
 
+        def _record_col(
+            it: int,
+            c_col: np.ndarray,
+            c_clr: np.ndarray | None,
+            c_sparse_pairs: list[tuple[int, list[tuple[str, str]]]],
+            c_closest: list[tuple[str, str] | None] | None,
+        ) -> None:
+            nonlocal done
+            collision_grid[:, it] = c_col
+            if clearance_grid is not None and c_clr is not None:
+                clearance_grid[:, it] = c_clr
+            for ix, plist in c_sparse_pairs:
+                pairs_grid[ix][it] = plist
+                for pair in set(plist):
+                    pair_counts[pair] += 1
+            if closest_grid is not None and c_closest is not None:
+                for ix in range(nx):
+                    val = c_closest[ix]
+                    if val is not None:
+                        closest_grid[ix][it] = val
+            done += nx
+            if progress_callback is not None:
+                progress_callback(done, total)
+
         def _record_row(
             ix: int,
             r_col: np.ndarray,
@@ -1661,8 +2551,23 @@ class CollisionEngine:
             if progress_callback is not None:
                 progress_callback(done, total)
 
-        if n_workers > 1 and os.name == "posix":
-            global _FORK_ROW_FN
+        if is_serial and has_serial_as and is_j1_prismatic:
+            if n_workers > 1 and os.name == "posix":
+                global _FORK_ROW_FN
+                _FORK_ROW_FN = _eval_col_prismatic
+                ctx = multiprocessing.get_context("fork")
+                try:
+                    with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
+                        for it, c_col, c_clr, c_sparse, c_closest in pool.map(
+                            _fork_eval_row_worker, range(nt), chunksize=max(1, nt // (n_workers * 4))
+                        ):
+                            _record_col(it, c_col, c_clr, c_sparse, c_closest)
+                finally:
+                    _FORK_ROW_FN = None
+            else:
+                for it in range(nt):
+                    _record_col(*_eval_col_prismatic(it))
+        elif n_workers > 1 and os.name == "posix":
             _FORK_ROW_FN = _eval_row
             ctx = multiprocessing.get_context("fork")
             try:

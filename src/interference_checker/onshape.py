@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import struct
 import threading
 import time
 
@@ -1390,12 +1391,69 @@ def _mem_cache_put(cpath: Path, mesh: trimesh.Trimesh) -> None:
             _MESH_MEM_CACHE_BYTES -= evicted_bytes
 
 
-def _load_stl_file(cpath: Path) -> trimesh.Trimesh:
-    loaded = trimesh.load(cpath, file_type="stl")
+_STL_BIN_DTYPE = np.dtype(
+    [("normals", "<f4", (3,)), ("verts", "<f4", (3, 3)), ("attr", "<u2")]
+)
+_STL_HASH_C0 = np.uint64(0x9E3779B185EBCA87)
+_STL_HASH_C1 = np.uint64(0xC2B2AE3D27D4EB4F)
+_STL_HASH_C2 = np.uint64(0x165667B19E3779F9)
+_STL_VOID12 = np.dtype((np.void, 12))
+
+
+def _load_stl_bytes(raw: bytes) -> trimesh.Trimesh:
+    """Fast direct NumPy binary STL parser with bit-exact vertex deduplication (ASCII fallback)."""
+    n_bytes = len(raw)
+    if n_bytes >= 84:
+        (n_tris,) = struct.unpack_from("<I", raw, 80)
+        if 84 + n_tris * 50 == n_bytes:
+            if n_tris == 0:
+                return trimesh.Trimesh()
+            if not (raw[:5].lower() == b"solid" and b"facet" in raw[:256].lower()):
+                data = np.frombuffer(raw, dtype=_STL_BIN_DTYPE, offset=84, count=n_tris)
+                v_raw = np.array(data["verts"].reshape(-1, 3), dtype=np.float32, copy=True)
+                # Normalize IEEE-754 -0.0 -> +0.0 before bit-exact deduplication.
+                v_raw += np.float32(0.0)
+                u = v_raw.view(np.uint32)
+                with np.errstate(over="ignore"):
+                    h = (
+                        (u[:, 0].astype(np.uint64) * _STL_HASH_C0)
+                        ^ (u[:, 1].astype(np.uint64) * _STL_HASH_C1)
+                        ^ (u[:, 2].astype(np.uint64) * _STL_HASH_C2)
+                    )
+                order = np.argsort(h)
+                ho = h[order]
+                uo = u[order]
+                same_v = (
+                    (uo[1:, 0] == uo[:-1, 0])
+                    & (uo[1:, 1] == uo[:-1, 1])
+                    & (uo[1:, 2] == uo[:-1, 2])
+                )
+                same_h = ho[1:] == ho[:-1]
+                if np.array_equal(same_v, same_h):
+                    diff = np.empty(len(order), dtype=bool)
+                    diff[0] = True
+                    diff[1:] = ~same_h
+                    verts = v_raw[order[diff]].astype(np.float64)
+                    inv = np.empty(len(order), dtype=np.int64)
+                    inv[order] = np.cumsum(diff, dtype=np.int64) - 1
+                else:
+                    keys = v_raw.view(_STL_VOID12).ravel()
+                    _, first_idx, inv = np.unique(
+                        keys, return_index=True, return_inverse=True
+                    )
+                    verts = v_raw[first_idx].astype(np.float64)
+                faces = inv.reshape(-1, 3)
+                return trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+
+    loaded = trimesh.load(io.BytesIO(raw), file_type="stl")
     if isinstance(loaded, trimesh.Scene):
         geoms = [g for g in loaded.geometry.values() if isinstance(g, trimesh.Trimesh)]
         return trimesh.util.concatenate(geoms) if geoms else trimesh.Trimesh()
     return loaded
+
+
+def _load_stl_file(cpath: Path) -> trimesh.Trimesh:
+    return _load_stl_bytes(cpath.read_bytes())
 
 
 def _parse_point_array(raw_pts: Any) -> np.ndarray | None:
@@ -1694,12 +1752,7 @@ def load_onshape_model(
                 chord_tolerance=config.onshape.stl_chord_tolerance,
             )
             cpath.write_bytes(raw)
-            loaded = trimesh.load(io.BytesIO(raw), file_type="stl")
-            if isinstance(loaded, trimesh.Scene):
-                geoms = [g for g in loaded.geometry.values() if isinstance(g, trimesh.Trimesh)]
-                mesh = trimesh.util.concatenate(geoms) if geoms else trimesh.Trimesh()
-            else:
-                mesh = loaded
+            mesh = _load_stl_bytes(raw)
             _mem_cache_put(cpath, mesh)
             return cpath, occ.instance_name, mesh
 
@@ -1718,20 +1771,13 @@ def load_onshape_model(
     parts: list[PartMesh] = []
     for occ, cpath in occ_cpaths:
         base_mesh = mesh_cache[cpath]
-        if len(base_mesh.faces) == 0:
+        if len(base_mesh.faces) == 0 or len(base_mesh.vertices) == 0:
             continue
-        tf = occ.transform
-        verts = (base_mesh.vertices.view(np.ndarray) @ tf[:3, :3].T) + tf[:3, 3]
-        inst_mesh = trimesh.Trimesh(
-            vertices=verts,
-            faces=base_mesh.faces.view(np.ndarray),
-            process=False,
-        )
         parts.append(
             PartMesh(
                 name=occ.full_name,
                 group=occ.group,
-                mesh=inst_mesh,
+                mesh=None,
                 occurrence_path=occ.path,
                 metadata={
                     "part_id": occ.part_id,
@@ -1739,7 +1785,7 @@ def load_onshape_model(
                     "eid": occ.eid,
                 },
                 base_mesh=base_mesh,
-                base_transform=tf,
+                base_transform=occ.transform,
             )
         )
 

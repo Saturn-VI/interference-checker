@@ -55,6 +55,43 @@ class JointSpec:
             return mat
         return tf.rotation_matrix(dq, self.axis, point=self.pivot)
 
+    def transforms_batch(self, values_si: np.ndarray) -> np.ndarray:
+        """Vectorized `(N, 4, 4)` SE(3) transforms for an array of `values_si`."""
+        vals = np.asarray(values_si, dtype=np.float64).ravel()
+        n = len(vals)
+        mats = np.zeros((n, 4, 4), dtype=np.float64)
+        mats[:, 3, 3] = 1.0
+        if n == 0:
+            return mats
+        sign = -1.0 if self.invert else 1.0
+        dqs = sign * (vals - self.initial_value_si)
+        ax = self.axis
+        if self.kind == "prismatic":
+            mats[:, 0, 0] = 1.0
+            mats[:, 1, 1] = 1.0
+            mats[:, 2, 2] = 1.0
+            mats[:, :3, 3] = dqs[:, None] * ax[None, :]
+            return mats
+
+        # Vectorized Rodrigues rotation formula around `self.axis` through `self.pivot`.
+        c = np.cos(dqs)
+        s = np.sin(dqs)
+        omc = 1.0 - c
+        ux, uy, uz = float(ax[0]), float(ax[1]), float(ax[2])
+        r = mats[:, :3, :3]
+        r[:, 0, 0] = c + ux * ux * omc
+        r[:, 0, 1] = ux * uy * omc - uz * s
+        r[:, 0, 2] = ux * uz * omc + uy * s
+        r[:, 1, 0] = uy * ux * omc + uz * s
+        r[:, 1, 1] = c + uy * uy * omc
+        r[:, 1, 2] = uy * uz * omc - ux * s
+        r[:, 2, 0] = uz * ux * omc - uy * s
+        r[:, 2, 1] = uz * uy * omc + ux * s
+        r[:, 2, 2] = c + uz * uz * omc
+        piv = self.pivot
+        mats[:, :3, 3] = piv[None, :] - (r @ piv)
+        return mats
+
 
 @dataclass(frozen=True)
 class TwoDofKinematics:
@@ -82,9 +119,17 @@ class TwoDofKinematics:
         """4x4 world transform for link1 (e.g. elevator carriage / shoulder link)."""
         return self.joint1.transform(q1_si)
 
+    def link1_transforms_batch(self, q1_vals_si: np.ndarray) -> np.ndarray:
+        """Vectorized `(N1, 4, 4)` world transforms for link1."""
+        return self.joint1.transforms_batch(q1_vals_si)
+
     def link2_local_transform(self, q2_si: float) -> np.ndarray:
         """4x4 transform for joint2 alone at joint1's CAD reference pose."""
         return self.joint2.transform(q2_si)
+
+    def link2_local_transforms_batch(self, q2_vals_si: np.ndarray) -> np.ndarray:
+        """Vectorized `(N2, 4, 4)` local transforms for joint2."""
+        return self.joint2.transforms_batch(q2_vals_si)
 
     def link2_transform(self, q1_si: float, q2_si: float) -> np.ndarray:
         """4x4 world transform for link2 (e.g. pivoting arm / forearm / stage 2)."""

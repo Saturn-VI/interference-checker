@@ -8,6 +8,7 @@ from pathlib import Path
 import trimesh
 
 from .collision import GroupName, PartMesh, RobotModel
+from .onshape import _load_stl_file
 from .config import (
     AppConfig,
     default_unit_for_kind,
@@ -50,7 +51,7 @@ def _expand_mesh_paths(entries: list[str], base_dir: Path) -> list[Path]:
 
 
 def _load_mesh_file(path: Path, group: GroupName, scale_to_meters: float) -> list[PartMesh]:
-    loaded = trimesh.load(path, force=None)
+    loaded = _load_stl_file(path) if path.suffix.lower() == ".stl" else trimesh.load(path, force=None)
     parts: list[PartMesh] = []
 
     if isinstance(loaded, trimesh.Scene):

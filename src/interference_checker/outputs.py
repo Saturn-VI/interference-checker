@@ -6,6 +6,8 @@ import base64
 import csv
 import json
 import math
+import threading
+import weakref
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
@@ -155,6 +157,34 @@ def _cluster_decimate(
     return new_v.astype(np.float32), nf.astype(np.int32)
 
 
+_BASE_DECIMATE_LOCK = threading.Lock()
+_BASE_DECIMATE_CACHE: weakref.WeakKeyDictionary[
+    Any, dict[float, tuple[np.ndarray, np.ndarray]]
+] = weakref.WeakKeyDictionary()
+
+
+def _decimate_cached_mesh(mesh: Any, vox: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return cached `(verts_f32, faces_i32)` decimation for `mesh` at voxel size `vox`."""
+    key_vox = round(float(vox), 6)
+    with _BASE_DECIMATE_LOCK:
+        per_mesh = _BASE_DECIMATE_CACHE.get(mesh)
+        if per_mesh is not None and key_vox in per_mesh:
+            return per_mesh[key_vox]
+
+    verts = np.asarray(mesh.vertices.view(np.ndarray), dtype=np.float32)
+    faces = np.asarray(mesh.faces.view(np.ndarray), dtype=np.int32)
+    if len(faces) > 80:
+        verts, faces = _cluster_decimate(verts, faces, key_vox)
+
+    with _BASE_DECIMATE_LOCK:
+        per_mesh = _BASE_DECIMATE_CACHE.get(mesh)
+        if per_mesh is None:
+            per_mesh = {}
+            _BASE_DECIMATE_CACHE[mesh] = per_mesh
+        per_mesh[key_vox] = (verts, faces)
+    return verts, faces
+
+
 def _matches_ignore(name: str, patterns: list[str]) -> bool:
     low = name.lower()
     for pat in patterns:
@@ -189,7 +219,8 @@ def build_visualizer_payload(
         "arm": [],
     }
     for part in model.parts:
-        if len(part.mesh.faces) == 0 or len(part.mesh.vertices) == 0:
+        src_mesh = part.base_mesh if part.base_mesh is not None else part.mesh
+        if len(src_mesh.faces) == 0 or len(src_mesh.vertices) == 0:
             continue
         if ign and _matches_ignore(part.name, ign):
             continue
@@ -199,7 +230,7 @@ def build_visualizer_payload(
             uname = f"{part.name} #{suf}"
             suf += 1
         used_names.add(uname)
-        parts_by_group[part.group].append((uname, part.mesh))
+        parts_by_group[part.group].append((uname, part))
 
     for group in ("static", "elevator", "arm"):
         vox = voxel_by_group[group]
@@ -209,13 +240,20 @@ def build_visualizer_payload(
         v_offset = 0
         f_offset = 0
 
-        for uname, mesh in parts_by_group[group]:
-            verts = np.asarray(mesh.vertices, dtype=np.float32)
-            faces = np.asarray(mesh.faces, dtype=np.int32)
-            if len(faces) > 80:
-                verts, faces = _cluster_decimate(verts, faces, vox)
-            if len(faces) == 0 or len(verts) == 0:
-                continue
+        for uname, part in parts_by_group[group]:
+            if part.base_mesh is not None and part.base_transform is not None:
+                tf = np.asarray(part.base_transform, dtype=np.float32)
+                rot = tf[:3, :3]
+                det = float(abs(np.linalg.det(rot)))
+                scale = float(np.cbrt(det)) if det > 1e-12 else 1.0
+                v_loc, faces = _decimate_cached_mesh(part.base_mesh, vox / scale)
+                if len(faces) == 0 or len(v_loc) == 0:
+                    continue
+                verts = (v_loc @ rot.T) + tf[:3, 3]
+            else:
+                verts, faces = _decimate_cached_mesh(part.mesh, vox)
+                if len(faces) == 0 or len(verts) == 0:
+                    continue
             v_chunks.append(verts)
             f_chunks.append(faces + v_offset)
             part_spans.append([uname, f_offset, int(len(faces))])
