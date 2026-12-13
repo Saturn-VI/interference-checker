@@ -38,10 +38,12 @@ from .onshape import (
     parse_onshape_url,
 )
 from .outputs import (
-    _HTML_TEMPLATE,
     build_json_payload,
     build_visualizer_payload,
+    render_html_viewer,
 )
+
+_LOGO_SVG_PATH = Path(__file__).parent / "assets" / "logo.svg"
 
 # ---------------------------------------------------------------------------
 # In-memory OAuth2 session & background sweep job stores
@@ -762,11 +764,7 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                 )
                 payload_json = json.dumps(payload, separators=(",", ":"))
                 viz_json = json.dumps(viz_payload, separators=(",", ":"))
-                viewer_html = _HTML_TEMPLATE.replace(
-                    "__PAYLOAD_JSON__", payload_json
-                ).replace(
-                    "__VIZ_JSON__", viz_json
-                )
+                viewer_html = render_html_viewer(payload_json, viz_json)
 
                 mate_meta = {
                     "joint1": {
@@ -908,6 +906,14 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
             raise _APIError(400, str(exc)) from exc
         return jsonify({"ok": True, "updated": len(updates)})
 
+    @app.get("/logo.svg")
+    def logo_svg():
+        if not _LOGO_SVG_PATH.is_file():
+            raise _APIError(404, "Logo asset not found")
+        resp = Response(_LOGO_SVG_PATH.read_bytes(), mimetype="image/svg+xml")
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+        return resp
+
     @app.get("/panel")
     def panel_page():
         return Response(_PANEL_HTML, mimetype="text/html")
@@ -925,6 +931,7 @@ _PANEL_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>2-DOF Interference Checker — Onshape</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg" />
 <style>
   :root {
     --os-bg: #ffffff;
@@ -1379,10 +1386,7 @@ _PANEL_HTML = r"""<!DOCTYPE html>
 <div class="shell">
   <header class="panel-header">
     <h1 class="panel-title">
-      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <rect x="1.5" y="1.5" width="13" height="13" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
-        <path d="M5 11.5L11.5 5M5 5h6.5v6.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
+      <img src="/logo.svg" alt="" width="20" height="20" style="display:block;flex-shrink:0;" />
       <span>Interference Checker</span>
     </h1>
   </header>

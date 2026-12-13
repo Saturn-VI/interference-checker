@@ -207,12 +207,17 @@ def test_flask_element_right_panel_end_to_end(tmp_path: Path) -> None:
     app = create_app(cache_dir=str(tmp_path / "srv_cache"))
     client = app.test_client()
 
-    # Panel HTML + Onshape iframe CSP header
+    # Panel HTML + Onshape iframe CSP header + logo asset
     r_panel = client.get("/panel")
     assert r_panel.status_code == 200
     assert "frame-ancestors" in r_panel.headers["Content-Security-Policy"]
     assert "onshape.com" in r_panel.headers["Content-Security-Policy"]
     assert "2-DOF Interference Checker" in r_panel.get_data(as_text=True)
+
+    r_logo = client.get("/logo.svg")
+    assert r_logo.status_code == 200
+    assert "svg" in r_logo.mimetype
+    assert "<svg" in r_logo.get_data(as_text=True)
 
     with patch("interference_checker.server._make_onshape_client", return_value=fake_client):
         # Inspect assembly via Onshape iframe query params

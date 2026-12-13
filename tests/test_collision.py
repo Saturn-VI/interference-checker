@@ -192,3 +192,55 @@ def test_fast_margin_matches_exact_clearance_margin() -> None:
     assert np.array_equal(res_fast_m.margin_violation_grid, res_exact.margin_violation_grid)
 
 
+def test_always_within_margin_joint_gap_is_filtered() -> None:
+    """Joint-adjacent parts sitting < margin apart at 100% of angles must not flag the entire map."""
+    # Carriage plate sits at y = -0.05..0.0, arm hub sits at y = 0.002..0.042 (constant 2mm axial gap at all theta!)
+    carriage_plate = trimesh.creation.box(extents=(0.08, 0.05, 0.08))
+    carriage_plate.apply_translation((0.0, -0.025, 0.0))
+
+    arm_hub = trimesh.creation.box(extents=(0.06, 0.04, 0.06))
+    arm_hub.apply_translation((0.0, 0.022, 0.0))
+
+    arm_tip = trimesh.creation.box(extents=(0.10, 0.04, 0.04))
+    arm_tip.apply_translation((0.40, 0.022, 0.0))
+
+    # Static obstacle near theta=0 at x=0 (only violates margin / collides near (x=0, theta=0))
+    static_obs = trimesh.creation.box(extents=(0.08, 0.08, 0.08))
+    static_obs.apply_translation((0.495, 0.022, 0.0))  # 5mm gap at (x=0, theta=0)
+
+    kin = ElevatorArmKinematics(
+        elevator_axis=np.array([0.0, 0.0, 1.0]),
+        arm_pivot=np.array([0.0, 0.0, 0.0]),
+        arm_axis=np.array([0.0, -1.0, 0.0]),
+    )
+    model = RobotModel(
+        parts=[
+            PartMesh("Static Obstacle", "static", static_obs),
+            PartMesh("Carriage Plate", "elevator", carriage_plate),
+            PartMesh("Arm Hub", "arm", arm_hub),
+            PartMesh("Arm Tip", "arm", arm_tip),
+        ],
+        kinematics=kin,
+    )
+    engine = CollisionEngine(model, check_arm_vs_static=True, check_arm_vs_elevator=True)
+    xs = np.linspace(0.0, 0.5, 6)
+    thetas = np.linspace(0.0, math.pi, 7)
+    margin_m = 0.01  # 10mm margin (> 2mm joint gap, > 5mm obstacle gap at (0,0))
+
+    res = engine.sweep(
+        xs,
+        thetas,
+        compute_clearance=False,
+        clearance_margin_m=margin_m,
+        check_margin_when_fast=True,
+        ignore_always_colliding_pairs=True,
+        workers=1,
+    )
+    # Without auto-filtering the 2mm joint gap, all 42 poses would be margin-violated.
+    # With auto-filtering, (x=0, theta=0) violates margin due to Static Obstacle, while far poses are safe!
+    assert bool(res.margin_violation_grid[0, 0]) is True
+    assert bool(res.margin_violation_grid[5, 6]) is False
+    assert res.safe_poses > 30
+
+
+

@@ -250,6 +250,7 @@ class CollisionEngine:
         check_elevator_vs_static: bool = False,
         ignore_parts: list[str] | None = None,
         ignore_pairs: list[tuple[str, str]] | None = None,
+        ignore_distance_pairs: list[tuple[str, str]] | None = None,
         _shared_state: dict[str, Any] | None = None,
     ) -> None:
         self.model = model
@@ -259,6 +260,7 @@ class CollisionEngine:
         self.check_elevator_vs_static = check_elevator_vs_static
         self.ignore_parts = list(ignore_parts or [])
         self.ignore_pairs = [(a, b) for a, b in (ignore_pairs or [])]
+        self.ignore_distance_pairs = [(a, b) for a, b in (ignore_distance_pairs or [])]
 
         self._creq = fcl.CollisionRequest()
         self._dreq = fcl.DistanceRequest(enable_signed_distance=True)
@@ -403,36 +405,71 @@ class CollisionEngine:
         # Precompute (N_a, N_b) ignore masks so inner loops never run fnmatch.
         self._allowed_masks: dict[tuple[GroupName, GroupName], np.ndarray | None] = {}
         self._all_ignored: dict[tuple[GroupName, GroupName], bool] = {}
+        self._dist_allowed_masks: dict[tuple[GroupName, GroupName], np.ndarray | None] = {}
+        self._dist_all_ignored: dict[tuple[GroupName, GroupName], bool] = {}
+        all_dist_ignores = self.ignore_pairs + self.ignore_distance_pairs
         for ga, gb in (("arm", "static"), ("arm", "elevator"), ("elevator", "static")):
             na = len(self._parts_by_group[ga])
             nb = len(self._parts_by_group[gb])
             if na == 0 or nb == 0:
                 self._allowed_masks[(ga, gb)] = None
                 self._all_ignored[(ga, gb)] = False
-                continue
-            if not self.ignore_pairs:
-                self._allowed_masks[(ga, gb)] = None
-                self._all_ignored[(ga, gb)] = False
+                self._dist_allowed_masks[(ga, gb)] = None
+                self._dist_all_ignored[(ga, gb)] = False
                 continue
             names_a = self._part_names[ga]
             names_b = self._part_names[gb]
-            mask = np.ones((na, nb), dtype=bool)
-            for ia, n_a in enumerate(names_a):
-                for ib, n_b in enumerate(names_b):
-                    if _pair_is_ignored(n_a, n_b, self.ignore_pairs):
-                        mask[ia, ib] = False
-            n_allowed = int(np.count_nonzero(mask))
-            if n_allowed == 0:
-                self._allowed_masks[(ga, gb)] = mask
-                self._all_ignored[(ga, gb)] = True
-            elif n_allowed == na * nb:
+
+            if not self.ignore_pairs:
                 self._allowed_masks[(ga, gb)] = None
                 self._all_ignored[(ga, gb)] = False
             else:
-                self._allowed_masks[(ga, gb)] = mask
-                self._all_ignored[(ga, gb)] = False
+                mask = np.ones((na, nb), dtype=bool)
+                for ia, n_a in enumerate(names_a):
+                    for ib, n_b in enumerate(names_b):
+                        if _pair_is_ignored(n_a, n_b, self.ignore_pairs):
+                            mask[ia, ib] = False
+                n_allowed = int(np.count_nonzero(mask))
+                if n_allowed == 0:
+                    self._allowed_masks[(ga, gb)] = mask
+                    self._all_ignored[(ga, gb)] = True
+                elif n_allowed == na * nb:
+                    self._allowed_masks[(ga, gb)] = None
+                    self._all_ignored[(ga, gb)] = False
+                else:
+                    self._allowed_masks[(ga, gb)] = mask
+                    self._all_ignored[(ga, gb)] = False
 
-    def _clone_with_ignore_pairs(self, extra_ignore_pairs: list[tuple[str, str]]) -> CollisionEngine:
+            if not self.ignore_distance_pairs:
+                self._dist_allowed_masks[(ga, gb)] = self._allowed_masks[(ga, gb)]
+                self._dist_all_ignored[(ga, gb)] = self._all_ignored[(ga, gb)]
+            else:
+                dmask = (
+                    self._allowed_masks[(ga, gb)].copy()
+                    if self._allowed_masks[(ga, gb)] is not None
+                    else np.ones((na, nb), dtype=bool)
+                )
+                for ia, n_a in enumerate(names_a):
+                    for ib, n_b in enumerate(names_b):
+                        if dmask[ia, ib] and _pair_is_ignored(n_a, n_b, all_dist_ignores):
+                            dmask[ia, ib] = False
+                n_dallowed = int(np.count_nonzero(dmask))
+                if n_dallowed == 0:
+                    self._dist_allowed_masks[(ga, gb)] = dmask
+                    self._dist_all_ignored[(ga, gb)] = True
+                elif n_dallowed == na * nb:
+                    self._dist_allowed_masks[(ga, gb)] = None
+                    self._dist_all_ignored[(ga, gb)] = False
+                else:
+                    self._dist_allowed_masks[(ga, gb)] = dmask
+                    self._dist_all_ignored[(ga, gb)] = False
+
+    def _clone_with_ignore_pairs(
+        self,
+        extra_ignore_pairs: list[tuple[str, str]],
+        *,
+        extra_distance_pairs: list[tuple[str, str]] | None = None,
+    ) -> CollisionEngine:
         """Create a lightweight CollisionEngine sharing already-built FCL geometries."""
         shared = {
             "parts_by_group": self._parts_by_group,
@@ -451,6 +488,7 @@ class CollisionEngine:
             check_elevator_vs_static=self.check_elevator_vs_static,
             ignore_parts=self.ignore_parts,
             ignore_pairs=self.ignore_pairs + list(extra_ignore_pairs),
+            ignore_distance_pairs=self.ignore_distance_pairs + list(extra_distance_pairs or []),
             _shared_state=shared,
         )
 
@@ -650,12 +688,16 @@ class CollisionEngine:
         mask = self._allowed_masks.get((group_a, group_b))
         if mask is not None and b_indices is not None:
             mask = mask[:, b_indices]
+        dist_mask = self._dist_allowed_masks.get((group_a, group_b))
+        if dist_mask is not None and b_indices is not None:
+            dist_mask = dist_mask[:, b_indices]
+        dist_all_ign = self._dist_all_ignored.get((group_a, group_b), False)
 
         names_a = self._part_names[group_a]
         names_b = self._part_names[group_b]
         creq = self._creq
 
-        if not compute_clearance:
+        if not compute_clearance or dist_all_ign:
             ov = (
                 (a_mins[:, 0:1] <= b_maxs[:, 0])
                 & (b_mins[:, 0] <= a_maxs[:, 0:1])
@@ -687,11 +729,10 @@ class CollisionEngine:
             np.maximum(a_mins[:, None, :] - b_maxs[None, :, :], b_mins[None, :, :] - a_maxs[:, None, :]),
         )
         d2 = np.einsum("ijk,ijk->ij", dx, dx)
-        if mask is not None:
-            d2 = np.where(mask, d2, np.inf)
+        d2_col = np.where(mask, d2, np.inf) if mask is not None else d2
 
         # 1) Exact collision check on overlapping AABB pairs
-        ii, jj_local = np.nonzero(d2 == 0.0)
+        ii, jj_local = np.nonzero(d2_col == 0.0)
         if len(ii) > 0:
             cols = []
             for i, jl in zip(ii.tolist(), jj_local.tolist()):
@@ -704,12 +745,13 @@ class CollisionEngine:
                 return True, 0.0, cols, cols[0]
 
         # 2) Exact branch-and-bound distance over pairs tighter than upper_bound_m
+        d2_dist = np.where(dist_mask, d2, np.inf) if dist_mask is not None else d2
         ub2 = upper_bound_m * upper_bound_m
-        ci, cj_local = np.nonzero(d2 < ub2)
+        ci, cj_local = np.nonzero(d2_dist < ub2)
         if len(ci) == 0:
             return False, None, [], None
 
-        c_d2 = d2[ci, cj_local]
+        c_d2 = d2_dist[ci, cj_local]
         order = np.argsort(c_d2)
         best_dist = upper_bound_m
         best_d2 = ub2
@@ -832,6 +874,150 @@ class CollisionEngine:
                 _FORK_ROW_FN = None
         return [eval_fn(i) for i in range(n_items)]
 
+    def _find_always_within_margin_1d(
+        self,
+        group_a: GroupName,
+        group_b: GroupName,
+        a_boxes: list[tuple[np.ndarray, np.ndarray]],
+        b_mins: np.ndarray,
+        b_maxs: np.ndarray,
+        set_pose_fn: Callable[[int], None],
+        margin_m: float,
+    ) -> list[tuple[str, str]]:
+        """Find part pairs `(a, b)` that remain within `< margin_m` at 100% of 1D poses (joint-adjacent gaps)."""
+        n = len(a_boxes)
+        if n < 2 or len(b_mins) == 0 or self._dist_all_ignored.get((group_a, group_b), False):
+            return []
+        na = len(a_boxes[0][0])
+        nb = len(b_mins)
+        if na == 0 or nb == 0:
+            return []
+
+        m2 = margin_m * margin_m
+        dmask = self._dist_allowed_masks.get((group_a, group_b))
+        cand = dmask.copy() if dmask is not None else np.ones((na, nb), dtype=bool)
+
+        # Fast 5-point AABB intersection eliminates 99% of pairs in <1ms.
+        sample_idxs = sorted({0, n // 4, n // 2, (3 * n) // 4, n - 1})
+        for k in sample_idxs:
+            am, aM = a_boxes[k]
+            dx = np.maximum(
+                0.0,
+                np.maximum(am[:, None, :] - b_maxs[None, :, :], b_mins[None, :, :] - aM[:, None, :]),
+            )
+            d2 = np.einsum("ijk,ijk->ij", dx, dx)
+            cand &= d2 < m2
+            if not np.any(cand):
+                return []
+
+        ci, cj = np.nonzero(cand)
+        alive = list(zip(ci.tolist(), cj.tolist()))
+
+        # Full AABB filter across all n poses on surviving candidates
+        for k in range(n):
+            am, aM = a_boxes[k]
+            next_alive: list[tuple[int, int]] = []
+            for i, j in alive:
+                d_x = max(0.0, float(am[i, 0] - b_maxs[j, 0]), float(b_mins[j, 0] - aM[i, 0]))
+                d_y = max(0.0, float(am[i, 1] - b_maxs[j, 1]), float(b_mins[j, 1] - aM[i, 1]))
+                d_z = max(0.0, float(am[i, 2] - b_maxs[j, 2]), float(b_mins[j, 2] - aM[i, 2]))
+                if (d_x * d_x + d_y * d_y + d_z * d_z) < m2:
+                    next_alive.append((i, j))
+            alive = next_alive
+            if not alive:
+                return []
+
+        # Exact FCL distance filter across all n poses on the remaining joint-adjacent candidates
+        dreq = self._dreq
+        for k in range(n):
+            set_pose_fn(k)
+            next_alive = []
+            for i, j in alive:
+                dres = fcl.DistanceResult()
+                fcl.distance(self._get_dist_obj(group_a, i), self._get_dist_obj(group_b, j), dreq, dres)
+                if max(0.0, float(dres.min_distance)) < margin_m:
+                    next_alive.append((i, j))
+            alive = next_alive
+            if not alive:
+                return []
+
+        names_a = self._part_names[group_a]
+        names_b = self._part_names[group_b]
+        return [(names_a[i], names_b[j]) for i, j in alive]
+
+    def _find_always_within_margin_2d(
+        self,
+        group_a: GroupName,
+        group_b: GroupName,
+        nx: int,
+        nt: int,
+        get_boxes_fn: Callable[[int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+        set_pose_fn: Callable[[int, int], None],
+        margin_m: float,
+    ) -> list[tuple[str, str]]:
+        """Find 2D part pairs that stay `< margin_m` at 100% of `(ix, it)` poses (5-corner AABB prefilter)."""
+        if nx * nt < 2 or self._dist_all_ignored.get((group_a, group_b), False):
+            return []
+        a0, a1, b0, b1 = get_boxes_fn(0, 0)
+        na, nb = len(a0), len(b0)
+        if na == 0 or nb == 0:
+            return []
+
+        m2 = margin_m * margin_m
+        dmask = self._dist_allowed_masks.get((group_a, group_b))
+        cand = dmask.copy() if dmask is not None else np.ones((na, nb), dtype=bool)
+
+        corners = sorted({
+            (0, 0),
+            (0, nt - 1),
+            (nx - 1, 0),
+            (nx - 1, nt - 1),
+            (nx // 2, nt // 2),
+        })
+        for ix, it in corners:
+            am, aM, bm, bM = get_boxes_fn(ix, it)
+            dx = np.maximum(
+                0.0,
+                np.maximum(am[:, None, :] - bM[None, :, :], bm[None, :, :] - aM[:, None, :]),
+            )
+            d2 = np.einsum("ijk,ijk->ij", dx, dx)
+            cand &= d2 < m2
+            if not np.any(cand):
+                return []
+
+        ci, cj = np.nonzero(cand)
+        alive = list(zip(ci.tolist(), cj.tolist()))
+
+        # Full exact check across all (ix, it) only if any pair survived all 5 corners
+        dreq = self._dreq
+        for ix in range(nx):
+            for it in range(nt):
+                am, aM, bm, bM = get_boxes_fn(ix, it)
+                aabb_alive: list[tuple[int, int]] = []
+                for i, j in alive:
+                    d_x = max(0.0, float(am[i, 0] - bM[j, 0]), float(bm[j, 0] - aM[i, 0]))
+                    d_y = max(0.0, float(am[i, 1] - bM[j, 1]), float(bm[j, 1] - aM[i, 1]))
+                    d_z = max(0.0, float(am[i, 2] - bM[j, 2]), float(bm[j, 2] - aM[i, 2]))
+                    if (d_x * d_x + d_y * d_y + d_z * d_z) < m2:
+                        aabb_alive.append((i, j))
+                alive = aabb_alive
+                if not alive:
+                    return []
+                set_pose_fn(ix, it)
+                fcl_alive: list[tuple[int, int]] = []
+                for i, j in alive:
+                    dres = fcl.DistanceResult()
+                    fcl.distance(self._get_dist_obj(group_a, i), self._get_dist_obj(group_b, j), dreq, dres)
+                    if max(0.0, float(dres.min_distance)) < margin_m:
+                        fcl_alive.append((i, j))
+                alive = fcl_alive
+                if not alive:
+                    return []
+
+        names_a = self._part_names[group_a]
+        names_b = self._part_names[group_b]
+        return [(names_a[i], names_b[j]) for i, j in alive]
+
     def sweep(
         self,
         x_values_m: np.ndarray,
@@ -843,6 +1029,7 @@ class CollisionEngine:
         ignore_always_colliding_pairs: bool = False,
         workers: int | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
+        _filter_always_margin: bool = True,
     ) -> SweepResult:
         """Sweep a 2D (q1, q2) grid for any serial or parallel 2-DOF mechanism.
 
@@ -906,6 +1093,111 @@ class CollisionEngine:
                 arm_u0_0[it] = 0.0
                 arm_u1_0[it] = 0.0
 
+        # 0) Auto-exclude permanent joint-proximity pairs (< clearance_margin_m at 100% of poses)
+        #    from distance/margin queries so pivot/rail clearances don't flag the entire C-space.
+        if (
+            _filter_always_margin
+            and ignore_always_colliding_pairs
+            and need_dist
+            and clearance_margin_m > 0.0
+            and total > 1
+        ):
+            always_margin: list[tuple[str, str]] = []
+            if is_serial:
+                if self.check_arm_vs_elevator and has_arm and len(elev_mins_0) > 0:
+                    self._set_group_transform("elevator", self._identity_tf)
+                    always_margin.extend(
+                        self._find_always_within_margin_1d(
+                            "arm",
+                            "elevator",
+                            list(zip(arm_b0_0, arm_b1_0)),
+                            elev_mins_0,
+                            elev_maxs_0,
+                            lambda it: self._set_group_transform("arm", t2s[it]),
+                            clearance_margin_m,
+                        )
+                    )
+                if self.check_arm_vs_static and has_arm and len(stat_mins) > 0:
+                    def _get_as_2d(ix: int, it: int):
+                        if is_j1_prismatic:
+                            sh = t1s[ix][:3, 3]
+                            return arm_b0_0[it] + sh, arm_b1_0[it] + sh, stat_mins, stat_maxs
+                        b0, b1 = _transform_corners_batch(arm_corners_local, t1s[ix] @ t2s[it])
+                        return b0, b1, stat_mins, stat_maxs
+
+                    always_margin.extend(
+                        self._find_always_within_margin_2d(
+                            "arm",
+                            "static",
+                            nx,
+                            nt,
+                            _get_as_2d,
+                            lambda ix, it: self._set_group_transform("arm", t1s[ix] @ t2s[it]),
+                            clearance_margin_m,
+                        )
+                    )
+            else:
+                if self.check_arm_vs_static and has_arm and len(stat_mins) > 0:
+                    always_margin.extend(
+                        self._find_always_within_margin_1d(
+                            "arm",
+                            "static",
+                            list(zip(arm_b0_0, arm_b1_0)),
+                            stat_mins,
+                            stat_maxs,
+                            lambda it: self._set_group_transform("arm", t2s[it]),
+                            clearance_margin_m,
+                        )
+                    )
+                if self.check_arm_vs_elevator and has_arm and len(elev_corners_local) > 0:
+                    def _get_ae_2d(ix: int, it: int):
+                        eb0, eb1 = _transform_corners_batch(elev_corners_local, t1s[ix])
+                        return arm_b0_0[it], arm_b1_0[it], eb0, eb1
+
+                    def _set_ae_2d(ix: int, it: int) -> None:
+                        self._set_group_transform("elevator", t1s[ix])
+                        self._set_group_transform("arm", t2s[it])
+
+                    always_margin.extend(
+                        self._find_always_within_margin_2d(
+                            "arm",
+                            "elevator",
+                            nx,
+                            nt,
+                            _get_ae_2d,
+                            _set_ae_2d,
+                            clearance_margin_m,
+                        )
+                    )
+            if self.check_elevator_vs_static and len(elev_corners_local) > 0 and len(stat_mins) > 0:
+                elev_boxes = [_transform_corners_batch(elev_corners_local, t_e) for t_e in t1s]
+                always_margin.extend(
+                    self._find_always_within_margin_1d(
+                        "elevator",
+                        "static",
+                        elev_boxes,
+                        stat_mins,
+                        stat_maxs,
+                        lambda ix: self._set_group_transform("elevator", t1s[ix]),
+                        clearance_margin_m,
+                    )
+                )
+            if always_margin:
+                sub_engine = self._clone_with_ignore_pairs([], extra_distance_pairs=always_margin)
+                rerun = sub_engine.sweep(
+                    xs,
+                    thetas,
+                    compute_clearance=compute_clearance,
+                    clearance_margin_m=clearance_margin_m,
+                    check_margin_when_fast=check_margin_when_fast,
+                    ignore_always_colliding_pairs=ignore_always_colliding_pairs,
+                    workers=workers,
+                    progress_callback=progress_callback,
+                    _filter_always_margin=False,
+                )
+                rerun.elapsed_seconds = time.perf_counter() - t0
+                return rerun
+
         # 1) Precompute 1D caches (parallelized when compute_clearance=True and nt/nx is large)
         ignored_always: list[tuple[str, str]] = []
         arm_elev_cache: list[tuple[bool, float | None, list[tuple[str, str]], tuple[str, str] | None]]
@@ -957,6 +1249,7 @@ class CollisionEngine:
                             ignore_always_colliding_pairs=True,
                             workers=workers,
                             progress_callback=progress_callback,
+                            _filter_always_margin=False,
                         )
                         rerun.ignored_always_colliding_pairs = sorted(
                             set(always_ae) | set(rerun.ignored_always_colliding_pairs)
@@ -1399,6 +1692,7 @@ class CollisionEngine:
                     ignore_always_colliding_pairs=False,
                     workers=workers,
                     progress_callback=progress_callback,
+                    _filter_always_margin=False,
                 )
                 rerun.ignored_always_colliding_pairs = ignored_always
                 rerun.elapsed_seconds = time.perf_counter() - t0

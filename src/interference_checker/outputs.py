@@ -657,6 +657,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Interference Checker — Configuration Space &amp; 3D Viewer</title>
+<link rel="icon" type="image/svg+xml" href="__LOGO_DATA_URI__" />
 <style>
   :root {
     --os-page: #eef0f3;
@@ -918,10 +919,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 <body>
 <header>
   <h1 class="hdr-title">
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect x="1.5" y="1.5" width="13" height="13" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
-      <path d="M5 11.5L11.5 5M5 5h6.5v6.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>
+    <img src="__LOGO_DATA_URI__" alt="" width="22" height="22" style="display:block;flex-shrink:0;" />
     <span>Interference Checker — Configuration Space &amp; 3D Viewer</span>
   </h1>
   <div class="stats" id="headerStats"></div>
@@ -2384,6 +2382,25 @@ render2D();
 """
 
 
+_LOGO_SVG_PATH = Path(__file__).parent / "assets" / "logo.svg"
+
+
+def _logo_data_uri() -> str:
+    if _LOGO_SVG_PATH.is_file():
+        b64 = base64.b64encode(_LOGO_SVG_PATH.read_bytes()).decode("ascii")
+        return f"data:image/svg+xml;base64,{b64}"
+    return ""
+
+
+def render_html_viewer(payload_json: str, viz_json: str) -> str:
+    """Render the self-contained interactive 2D + 3D HTML viewer."""
+    return (
+        _HTML_TEMPLATE.replace("__LOGO_DATA_URI__", _logo_data_uri())
+        .replace("__PAYLOAD_JSON__", payload_json)
+        .replace("__VIZ_JSON__", viz_json)
+    )
+
+
 def write_html(
     result: SweepResult,
     units: UnitsConfig,
@@ -2401,10 +2418,9 @@ def write_html(
         if model is not None
         else None
     )
-    html = _HTML_TEMPLATE.replace(
-        "__PAYLOAD_JSON__", json.dumps(payload, separators=(",", ":"))
-    ).replace(
-        "__VIZ_JSON__", json.dumps(viz_payload, separators=(",", ":"))
+    html = render_html_viewer(
+        json.dumps(payload, separators=(",", ":")),
+        json.dumps(viz_payload, separators=(",", ":")),
     )
     out.write_text(html, encoding="utf-8")
     return out
