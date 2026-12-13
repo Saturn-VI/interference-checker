@@ -288,6 +288,10 @@ class SweepRequest:
     q2_steps: int = 241
     invert_q1: bool = False
     invert_q2: bool = False
+    wrap_q1: bool = False
+    wrap_q2: bool = False
+    exclude_q1: list[tuple[float, float]] = field(default_factory=list)
+    exclude_q2: list[tuple[float, float]] = field(default_factory=list)
 
     fast: bool = True
     clearance_margin: float = 0.25
@@ -317,6 +321,54 @@ def _require_json_dict() -> dict[str, Any]:
     if not isinstance(data, dict):
         raise _APIError(400, "Expected JSON object body.")
     return data
+
+
+def _parse_exclude_ranges(raw: Any) -> list[tuple[float, float]]:
+    """Parse excluded axis intervals from either `[[a, b], ...]` or `'a..b, c..d'`."""
+    out: list[tuple[float, float]] = []
+    if raw is None:
+        return out
+    if isinstance(raw, str):
+        for chunk in raw.split(","):
+            s = chunk.strip()
+            if not s:
+                continue
+            sep = ".." if ".." in s else (":" if ":" in s else None)
+            if sep is None:
+                raise _APIError(422, f"Invalid excluded range '{s}'. Use 'a..b' (e.g. '120..180').")
+            parts = s.split(sep, 1)
+            try:
+                out.append((float(parts[0].strip()), float(parts[1].strip())))
+            except ValueError as exc:
+                raise _APIError(422, f"Invalid numeric bounds in excluded range '{s}'.") from exc
+        return out
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                try:
+                    out.append((float(item[0]), float(item[1])))
+                except (TypeError, ValueError) as exc:
+                    raise _APIError(422, f"Invalid excluded range entry {item!r}.") from exc
+        return out
+    return out
+
+
+def _axis_excluded_mask(
+    vals: np.ndarray,
+    ranges: list[tuple[float, float]],
+    *,
+    wrap: bool,
+) -> np.ndarray:
+    mask = np.zeros(len(vals), dtype=bool)
+    eps = 1e-9
+    for a, b in ranges:
+        if a <= b:
+            mask |= (vals >= a - eps) & (vals <= b + eps)
+        elif wrap:
+            mask |= (vals >= a - eps) | (vals <= b + eps)
+        else:
+            mask |= (vals >= b - eps) & (vals <= a + eps)
+    return mask
 
 
 def _parse_sweep_request(data: dict[str, Any]) -> SweepRequest:
@@ -370,6 +422,10 @@ def _parse_sweep_request(data: dict[str, Any]) -> SweepRequest:
         q2_steps=q2_steps,
         invert_q1=bool(data.get("invert_q1", False)),
         invert_q2=bool(data.get("invert_q2", False)),
+        wrap_q1=bool(data.get("wrap_q1", False)),
+        wrap_q2=bool(data.get("wrap_q2", False)),
+        exclude_q1=_parse_exclude_ranges(data.get("exclude_q1")),
+        exclude_q2=_parse_exclude_ranges(data.get("exclude_q2")),
         fast=bool(data.get("fast", True)),
         clearance_margin=clearance_margin,
         check_link2_vs_static=bool(data.get("check_link2_vs_static", True)),
@@ -758,7 +814,41 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
 
                 job.stage = "Building 2D map & 3D visualizer..."
                 job.progress = 0.96
-                payload = build_json_payload(result, cfg.units, kinematics=kin)
+                q1_wrap = bool(body.wrap_q1 and kin.joint1.kind == "revolute")
+                q2_wrap = bool(body.wrap_q2 and kin.joint2.kind == "revolute")
+                if body.exclude_q1 or body.exclude_q2:
+                    q1_user_arr = np.linspace(body.q1_min, body.q1_max, body.q1_steps)
+                    q2_user_arr = np.linspace(body.q2_min, body.q2_max, body.q2_steps)
+                    ex1 = _axis_excluded_mask(q1_user_arr, body.exclude_q1, wrap=q1_wrap)
+                    ex2 = _axis_excluded_mask(q2_user_arr, body.exclude_q2, wrap=q2_wrap)
+                    nx_r, nt_r = result.shape
+                    p1 = ("Excluded range", kin.joint1.name)
+                    p2 = ("Excluded range", kin.joint2.name)
+                    for ix in range(nx_r):
+                        for it in range(nt_r):
+                            if ex1[ix] or ex2[it]:
+                                result.collision_grid[ix, it] = True
+                                result.margin_violation_grid[ix, it] = False
+                                if result.clearance_grid_m is not None:
+                                    result.clearance_grid_m[ix, it] = 0.0
+                                if ex1[ix] and p1 not in result.colliding_pairs_grid[ix][it]:
+                                    result.colliding_pairs_grid[ix][it].append(p1)
+                                if ex2[it] and p2 not in result.colliding_pairs_grid[ix][it]:
+                                    result.colliding_pairs_grid[ix][it].append(p2)
+                    if np.any(ex1):
+                        result.pair_collision_counts[p1] = int(np.count_nonzero(ex1)) * nt_r
+                    if np.any(ex2):
+                        result.pair_collision_counts[p2] = int(np.count_nonzero(ex2)) * nx_r
+
+                payload = build_json_payload(
+                    result,
+                    cfg.units,
+                    kinematics=kin,
+                    q1_wrap=q1_wrap,
+                    q2_wrap=q2_wrap,
+                    q1_excluded=[[a, b] for a, b in body.exclude_q1],
+                    q2_excluded=[[a, b] for a, b in body.exclude_q2],
+                )
                 viz_payload = build_visualizer_payload(
                     model, cfg.units, ignore_parts=cfg.collision.ignore_parts
                 )
@@ -1304,12 +1394,46 @@ _PANEL_HTML = r"""<!DOCTYPE html>
   }
   .export-row {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    flex-direction: column;
+    gap: 6px;
     margin-top: 8px;
     padding-top: 8px;
     border-top: 1px solid var(--os-divider);
+  }
+  .export-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .format-info {
+    background: var(--os-surface);
+    border: 1px solid var(--os-divider);
+    border-radius: var(--radius);
+    padding: 7px 9px;
+    font-size: 11px;
+    color: var(--os-text-secondary);
+    line-height: 1.45;
+  }
+  .format-info dl { margin: 0; }
+  .format-info dt { font-weight: 600; color: var(--os-text); margin-top: 4px; }
+  .format-info dt:first-child { margin-top: 0; }
+  .format-info dd { margin: 1px 0 0; }
+  .format-info code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    background: var(--os-bg);
+    border: 1px solid var(--os-divider);
+    border-radius: 2px;
+    padding: 0 3px;
+  }
+  .ex-row {
+    margin-top: 6px;
+  }
+  .ex-row input {
+    height: 25px;
+    font-size: 11.5px;
   }
   .hint {
     font-size: 11px;
@@ -1471,8 +1595,14 @@ _PANEL_HTML = r"""<!DOCTYPE html>
         <label class="fld">Max <input id="q1Max" type="number" step="any" value="30" /></label>
         <label class="fld">Steps <input id="q1Steps" type="number" min="5" max="301" value="121" /></label>
       </div>
-      <div class="row" style="margin-top:6px;">
+      <div class="row" style="margin-top:6px;gap:12px;">
         <label class="check-inline"><input type="checkbox" id="inv1" /> Invert direction</label>
+        <label class="check-inline hidden" id="wrap1Wrap"><input type="checkbox" id="wrap1" /> Wraparound</label>
+      </div>
+      <div class="ex-row">
+        <label class="fld">Exclude ranges (optional)
+          <input id="ex1Input" type="text" placeholder="e.g. 0..2, 22..25" />
+        </label>
       </div>
     </div>
 
@@ -1496,8 +1626,14 @@ _PANEL_HTML = r"""<!DOCTYPE html>
         <label class="fld">Max <input id="q2Max" type="number" step="any" value="180" /></label>
         <label class="fld">Steps <input id="q2Steps" type="number" min="5" max="721" value="241" /></label>
       </div>
-      <div class="row" style="margin-top:6px;">
+      <div class="row" style="margin-top:6px;gap:12px;">
         <label class="check-inline"><input type="checkbox" id="inv2" /> Invert direction</label>
+        <label class="check-inline hidden" id="wrap2Wrap"><input type="checkbox" id="wrap2" /> Wraparound</label>
+      </div>
+      <div class="ex-row">
+        <label class="fld">Exclude ranges (optional)
+          <input id="ex2Input" type="text" placeholder="e.g. 120..180, -180..-150" />
+        </label>
       </div>
     </div>
 
@@ -1576,6 +1712,7 @@ _PANEL_HTML = r"""<!DOCTYPE html>
       <span class="leg-item"><span class="leg-swatch" style="background:#d4a72c;"></span>Margin</span>
       <span class="leg-item"><span class="leg-swatch" style="background:#cf222e;"></span>Collision</span>
     </div>
+    <div id="axisIntervalLine" class="hint" style="margin-bottom:5px;font-variant-numeric:tabular-nums;"></div>
     <canvas id="mapCanvas" width="340" height="248"></canvas>
 
     <div id="poseLine" class="pose-box">Hover or click a cell on the map to inspect a pose.</div>
@@ -1588,12 +1725,42 @@ _PANEL_HTML = r"""<!DOCTYPE html>
 
     <button id="driveBtn" style="width:100%;margin-top:6px;" class="hidden">Drive assembly to pose</button>
     <div class="export-row">
-      <span class="hint">Download sweep</span>
-      <div class="row" style="gap:4px;">
-        <button type="button" id="dlPngBtn" class="btn-sm">PNG</button>
-        <button type="button" id="dlCsvBtn" class="btn-sm">CSV</button>
-        <button type="button" id="dlJsonBtn" class="btn-sm">JSON</button>
+      <div class="export-bar">
+        <span class="hint">Download sweep</span>
+        <div class="row" style="gap:4px;">
+          <button type="button" id="dlPngBtn" class="btn-sm">PNG</button>
+          <button type="button" id="dlCsvBtn" class="btn-sm">CSV</button>
+          <button type="button" id="dlJsonBtn" class="btn-sm">JSON</button>
+        </div>
       </div>
+      <div class="export-bar">
+        <span class="hint">Export code (2D bool)</span>
+        <div class="row" style="gap:4px;">
+          <button type="button" id="dlJavaBtn" class="btn-sm">Java</button>
+          <button type="button" id="dlCppBtn" class="btn-sm">C++</button>
+          <button type="button" id="dlPyBtn" class="btn-sm">Python</button>
+        </div>
+      </div>
+      <details class="options-box" style="margin-top:2px;padding-top:6px;">
+        <summary>
+          <svg class="chev" width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+            <path d="M3 2l4 3-4 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Download format info</span>
+        </summary>
+        <div class="format-info" style="margin-top:6px;">
+          <dl>
+            <dt>PNG</dt>
+            <dd>High-res pixel-sharp 2D map with axis intervals (<code>Δ</code>), legend, stats, and any active path.</dd>
+            <dt>CSV</dt>
+            <dd>One row per grid pose: <code>q1, q2, colliding (0/1), margin_violation (0/1), clearance, colliding_pairs</code>.</dd>
+            <dt>JSON</dt>
+            <dd>Full payload with <code>axes</code> (units, step <code>Δ</code>, wraparound, excluded ranges), 2D grids, and <code>safe_theta_intervals_by_x</code>.</dd>
+            <dt>Java / C++ / Python</dt>
+            <dd>Drop-in file (<code>InterferenceMap.java</code>, <code>interference_map.hpp</code>, <code>interference_map.py</code>) with axis bounds, step size, wrap flags, and 2D boolean array <code>[q1_idx][q2_idx]</code> where <code>true</code> = collision <strong>or</strong> within clearance margin.</dd>
+          </dl>
+        </div>
+      </details>
     </div>
     <div id="pathSummary" class="hint" style="margin-top:8px;"></div>
     <div id="wpList" style="margin-top:4px;"></div>
@@ -1798,13 +1965,39 @@ function contextBody() {
   };
 }
 
+function fmtStep(val) {
+  if (!Number.isFinite(val) || val <= 0) return "0";
+  return String(Number(val.toFixed(4)));
+}
+
+function updateJointHint(slot) {
+  const sel = document.getElementById(slot === 1 ? "j1Select" : "j2Select");
+  const m = matesById.get(sel.value);
+  if (!m) return;
+  const unit = m.kind === "prismatic" ? "in" : "deg";
+  const minV = parseFloat(document.getElementById(slot === 1 ? "q1Min" : "q2Min").value);
+  const maxV = parseFloat(document.getElementById(slot === 1 ? "q1Max" : "q2Max").value);
+  const steps = parseInt(document.getElementById(slot === 1 ? "q1Steps" : "q2Steps").value, 10);
+  const stepSz = (Number.isFinite(minV) && Number.isFinite(maxV) && steps > 1)
+    ? Math.abs(maxV - minV) / (steps - 1)
+    : 0;
+  const inv = document.getElementById(slot === 1 ? "inv1" : "inv2").checked;
+  const curVal = m.value !== null ? (inv ? -m.value : m.value) : null;
+  const stepTxt = stepSz > 0 ? `Δ=${fmtStep(stepSz)} ${unit}` : unit;
+  const posTxt = curVal !== null ? ` · now ${Number(curVal.toFixed(2))} ${unit}` : "";
+  document.getElementById(slot === 1 ? "j1UnitHint" : "j2UnitHint").textContent = `${stepTxt}${posTxt}`;
+}
+
 function updateJointDefaults(slot, autoInvert = true) {
   const sel = document.getElementById(slot === 1 ? "j1Select" : "j2Select");
   const m = matesById.get(sel.value);
   if (!m) return;
   const isPris = m.kind === "prismatic";
-  const unit = isPris ? "in" : "deg";
   const invEl = document.getElementById(slot === 1 ? "inv1" : "inv2");
+  const wrapWrap = document.getElementById(slot === 1 ? "wrap1Wrap" : "wrap2Wrap");
+  const wrapEl = document.getElementById(slot === 1 ? "wrap1" : "wrap2");
+  wrapWrap.classList.toggle("hidden", isPris);
+  if (isPris) wrapEl.checked = false;
 
   // Auto-invert downward-pointing (-Z) sliders with negative CAD limits (e.g. -25..0 in -> 0..25 in)
   if (autoInvert) {
@@ -1818,21 +2011,18 @@ function updateJointDefaults(slot, autoInvert = true) {
   }
   const inv = invEl.checked;
 
-  let qMin, qMax, fromLimits = false;
+  let qMin, qMax;
   if (m.limit_min !== null && m.limit_max !== null) {
     qMin = inv ? -m.limit_max : m.limit_min;
     qMax = inv ? -m.limit_min : m.limit_max;
-    fromLimits = true;
   } else if (m.limit_min !== null) {
     const base = inv ? -m.limit_min : m.limit_min;
     qMin = inv ? base - (isPris ? 30 : 180) : base;
     qMax = inv ? base : base + (isPris ? 30 : 180);
-    fromLimits = true;
   } else if (m.limit_max !== null) {
     const base = inv ? -m.limit_max : m.limit_max;
     qMin = inv ? base : base - (isPris ? 30 : 180);
     qMax = inv ? base + (isPris ? 30 : 180) : base;
-    fromLimits = true;
   } else {
     qMin = isPris ? 0 : -180;
     qMax = isPris ? 30 : 180;
@@ -1847,11 +2037,7 @@ function updateJointDefaults(slot, autoInvert = true) {
   document.getElementById(slot === 1 ? "q1Min" : "q2Min").value = Number(qMin.toFixed(3));
   document.getElementById(slot === 1 ? "q1Max" : "q2Max").value = Number(qMax.toFixed(3));
   document.getElementById(slot === 1 ? "q1Steps" : "q2Steps").value = String(steps);
-
-  const curVal = m.value !== null ? (inv ? -m.value : m.value) : null;
-  const limTxt = fromLimits ? `${Number(qMin.toFixed(2))}..${Number(qMax.toFixed(2))} ${unit}` : `${unit}`;
-  const posTxt = curVal !== null ? ` · now ${Number(curVal.toFixed(2))} ${unit}` : "";
-  document.getElementById(slot === 1 ? "j1UnitHint" : "j2UnitHint").textContent = `${limTxt}${posTxt}`;
+  updateJointHint(slot);
 }
 
 function flipSlotBoundsOnInvert(slot) {
@@ -1862,15 +2048,7 @@ function flipSlotBoundsOnInvert(slot) {
     minEl.value = Number((-b).toFixed(3));
     maxEl.value = Number((-a).toFixed(3));
   }
-  const sel = document.getElementById(slot === 1 ? "j1Select" : "j2Select");
-  const m = matesById.get(sel.value);
-  if (m) {
-    const unit = m.kind === "prismatic" ? "in" : "deg";
-    const inv = document.getElementById(slot === 1 ? "inv1" : "inv2").checked;
-    const curVal = m.value !== null ? (inv ? -m.value : m.value) : null;
-    const posTxt = curVal !== null ? ` · now ${Number(curVal.toFixed(2))} ${unit}` : "";
-    document.getElementById(slot === 1 ? "j1UnitHint" : "j2UnitHint").textContent = `${minEl.value}..${maxEl.value} ${unit}${posTxt}`;
-  }
+  updateJointHint(slot);
 }
 
 async function inspectAssembly() {
@@ -1994,6 +2172,8 @@ document.getElementById("j1Select").addEventListener("change", () => updateJoint
 document.getElementById("j2Select").addEventListener("change", () => updateJointDefaults(2, true));
 document.getElementById("inv1").addEventListener("change", () => flipSlotBoundsOnInvert(1));
 document.getElementById("inv2").addEventListener("change", () => flipSlotBoundsOnInvert(2));
+for (const id of ["q1Min", "q1Max", "q1Steps"]) document.getElementById(id).addEventListener("input", () => updateJointHint(1));
+for (const id of ["q2Min", "q2Max", "q2Steps"]) document.getElementById(id).addEventListener("input", () => updateJointHint(2));
 document.getElementById("pickJ1Btn").addEventListener("click", () => setPickMode(1));
 document.getElementById("pickJ2Btn").addEventListener("click", () => setPickMode(2));
 
@@ -2039,6 +2219,10 @@ document.getElementById("runBtn").addEventListener("click", async () => {
     q2_steps: parseInt(document.getElementById("q2Steps").value, 10),
     invert_q1: document.getElementById("inv1").checked,
     invert_q2: document.getElementById("inv2").checked,
+    wrap_q1: j1.kind === "revolute" && document.getElementById("wrap1").checked,
+    wrap_q2: j2.kind === "revolute" && document.getElementById("wrap2").checked,
+    exclude_q1: document.getElementById("ex1Input").value.trim(),
+    exclude_q2: document.getElementById("ex2Input").value.trim(),
     fast: document.getElementById("fastSelect").value === "true",
     clearance_margin: marginVal,
     check_link2_vs_static: document.getElementById("chkL2S").checked,
@@ -2141,14 +2325,38 @@ function isUnsafe(ix, it) {
   return DATA.collision_grid[ix][it] === 1 || DATA.margin_violation_grid[ix][it] === 1;
 }
 
+function wrapFlags() {
+  return {
+    wx: Boolean(DATA && DATA.axes && DATA.axes.q1_wrap),
+    wt: Boolean(DATA && DATA.axes && DATA.axes.q2_wrap),
+  };
+}
+
+function wrappedDelta(a, b, n, wrap) {
+  let d = b - a;
+  if (wrap && n > 1) {
+    if (d > n / 2) d -= n;
+    else if (d < -n / 2) d += n;
+  }
+  return d;
+}
+
+function wrapIdx(v, n) {
+  return ((v % n) + n) % n;
+}
+
 function lineOfSight(ix0, it0, ix1, it1) {
   const nx = DATA.x_values.length, nt = DATA.theta_values.length;
-  const dx = ix1 - ix0, dt = it1 - it0;
+  const { wx, wt } = wrapFlags();
+  const dx = wrappedDelta(ix0, ix1, nx, wx);
+  const dt = wrappedDelta(it0, it1, nt, wt);
   const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dt)) * 1.5));
   let pIx = ix0, pIt = it0;
   for (let s = 0; s <= steps; s++) {
     const f = s / steps;
-    const rix = Math.round(ix0 + f * dx), rit = Math.round(it0 + f * dt);
+    let rix = Math.round(ix0 + f * dx), rit = Math.round(it0 + f * dt);
+    if (wx) rix = wrapIdx(rix, nx);
+    if (wt) rit = wrapIdx(rit, nt);
     if (rix < 0 || rix >= nx || rit < 0 || rit >= nt || isUnsafe(rix, rit)) return false;
     if (rix !== pIx && rit !== pIt && (isUnsafe(pIx, rit) || isUnsafe(rix, pIt))) return false;
     pIx = rix; pIt = rit;
@@ -2158,14 +2366,19 @@ function lineOfSight(ix0, it0, ix1, it1) {
 
 function findMinimalPath(start, goal) {
   const nx = DATA.x_values.length, nt = DATA.theta_values.length;
+  const { wx, wt } = wrapFlags();
   if (isUnsafe(start.ix, start.it) || isUnsafe(goal.ix, goal.it)) return null;
   if (lineOfSight(start.ix, start.it, goal.ix, goal.it)) return [start, goal];
 
-  // Global 2-segment corner search + refinement
+  // Global 2-segment corner search + refinement (wraparound-aware)
   let bestM = null, bestLen = Infinity;
-  const tryM = (ix, it) => {
+  const tryM = (ixRaw, itRaw) => {
+    const ix = wx ? wrapIdx(ixRaw, nx) : ixRaw;
+    const it = wt ? wrapIdx(itRaw, nt) : itRaw;
     if (ix < 0 || ix >= nx || it < 0 || it >= nt || isUnsafe(ix, it)) return;
-    const len = Math.hypot(ix - start.ix, it - start.it) + Math.hypot(goal.ix - ix, goal.it - it);
+    const len =
+      Math.hypot(wrappedDelta(start.ix, ix, nx, wx), wrappedDelta(start.it, it, nt, wt)) +
+      Math.hypot(wrappedDelta(ix, goal.ix, nx, wx), wrappedDelta(it, goal.it, nt, wt));
     if (len >= bestLen - 1e-6) return;
     if (lineOfSight(start.ix, start.it, ix, it) && lineOfSight(ix, it, goal.ix, goal.it)) {
       bestLen = len; bestM = { ix, it };
@@ -2193,11 +2406,12 @@ function findMinimalPath(start, goal) {
     return [start, bestM, goal];
   }
 
-  // Fallback A* + greedy LOS simplification for >=3 segment mazes
+  // Fallback A* + greedy LOS simplification for >=3 segment mazes (wraparound-aware)
   const N = nx * nt, gScore = new Float64Array(N).fill(Infinity), prev = new Int32Array(N).fill(-1), closed = new Uint8Array(N);
   const open = new Map();
   const sK = start.ix * nt + start.it, gK = goal.ix * nt + goal.it;
-  gScore[sK] = 0; open.set(sK, Math.hypot(goal.ix - start.ix, goal.it - start.it));
+  gScore[sK] = 0;
+  open.set(sK, Math.hypot(wrappedDelta(start.ix, goal.ix, nx, wx), wrappedDelta(start.it, goal.it, nt, wt)));
   const dirs = [[-1,0,1],[1,0,1],[0,-1,1],[0,1,1],[-1,-1,1.414],[-1,1,1.414],[1,-1,1.414],[1,1,1.414]];
   while (open.size > 0) {
     let cur = -1, bf = Infinity;
@@ -2218,7 +2432,9 @@ function findMinimalPath(start, goal) {
     open.delete(cur); closed[cur] = 1;
     const cix = Math.floor(cur / nt), cit = cur % nt;
     for (let d = 0; d < 8; d++) {
-      const nix = cix + dirs[d][0], nit = cit + dirs[d][1];
+      let nix = cix + dirs[d][0], nit = cit + dirs[d][1];
+      if (wx) nix = wrapIdx(nix, nx);
+      if (wt) nit = wrapIdx(nit, nt);
       if (nix < 0 || nix >= nx || nit < 0 || nit >= nt || isUnsafe(nix, nit)) continue;
       if (d >= 4 && (isUnsafe(cix, nit) || isUnsafe(nix, cit))) continue;
       const nk = nix * nt + nit;
@@ -2226,11 +2442,44 @@ function findMinimalPath(start, goal) {
       const ng = gScore[cur] + dirs[d][2];
       if (ng < gScore[nk]) {
         gScore[nk] = ng; prev[nk] = cur;
-        open.set(nk, ng + Math.hypot(goal.ix - nix, goal.it - nit));
+        open.set(nk, ng + Math.hypot(wrappedDelta(nix, goal.ix, nx, wx), wrappedDelta(nit, goal.it, nt, wt)));
       }
     }
   }
   return null;
+}
+
+function traceWrappedPolyline(g, wps, ptFn, nx, nt, wx, wt) {
+  g.beginPath();
+  for (let i = 0; i < wps.length - 1; i++) {
+    const a = wps[i], b = wps[i + 1];
+    const dx = wrappedDelta(a.ix, b.ix, nx, wx);
+    const dt = wrappedDelta(a.it, b.it, nt, wt);
+    const wraps = (dx !== b.ix - a.ix) || (dt !== b.it - a.it);
+    if (!wraps) {
+      const p0 = ptFn(a.ix, a.it), p1 = ptFn(b.ix, b.it);
+      g.moveTo(p0.cx, p0.cy);
+      g.lineTo(p1.cx, p1.cy);
+    } else {
+      const steps = Math.max(4, Math.ceil(Math.hypot(dx, dt) * 2));
+      let pFx = a.ix, pFt = a.it;
+      const p0 = ptFn(pFx, pFt);
+      g.moveTo(p0.cx, p0.cy);
+      for (let s = 1; s <= steps; s++) {
+        const f = s / steps;
+        let fx = a.ix + f * dx, ft = a.it + f * dt;
+        if (wx) fx = ((fx % nx) + nx) % nx;
+        if (wt) ft = ((ft % nt) + nt) % nt;
+        const pt = ptFn(fx, ft);
+        if (Math.abs(fx - pFx) > nx * 0.5 || Math.abs(ft - pFt) > nt * 0.5) {
+          g.moveTo(pt.cx, pt.cy);
+        } else {
+          g.lineTo(pt.cx, pt.cy);
+        }
+        pFx = fx; pFt = ft;
+      }
+    }
+  }
 }
 
 function loadSweepResult(payload, canDrive) {
@@ -2242,6 +2491,13 @@ function loadSweepResult(payload, canDrive) {
 
   const pct = (100 * DATA.summary.safe_poses / Math.max(1, DATA.summary.total_poses)).toFixed(1);
   document.getElementById("mapStats").textContent = `${pct}% safe`;
+
+  const ax = DATA.axes || { q1_label: "q1", q2_label: "q2", q1_unit: DATA.units.x, q2_unit: DATA.units.theta };
+  const q1Step = DATA.x_values.length > 1 ? Math.abs(DATA.x_values[1] - DATA.x_values[0]) : 0;
+  const q2Step = DATA.theta_values.length > 1 ? Math.abs(DATA.theta_values[1] - DATA.theta_values[0]) : 0;
+  document.getElementById("axisIntervalLine").textContent =
+    `Y: ${ax.q1_label} (Δ=${fmtStep(q1Step)} ${ax.q1_unit}${ax.q1_wrap ? ", wrap" : ""}) · ` +
+    `X: ${ax.q2_label} (Δ=${fmtStep(q2Step)} ${ax.q2_unit}${ax.q2_wrap ? ", wrap" : ""})`;
 
   // Pre-render heatmap offscreen (1px-per-cell ImageData) in clean Onshape-compatible palette
   const nx = DATA.x_values.length, nt = DATA.theta_values.length;
@@ -2303,12 +2559,13 @@ function renderPanelMap() {
   mctx.lineWidth = 1;
   mctx.strokeRect(pr.x + 0.5, pr.y + 0.5, pr.w - 1, pr.h - 1);
 
-  // Clean CAD axis labels
+  // Clean CAD axis labels with step interval
   mctx.fillStyle = "#57606a";
   mctx.font = "10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
   mctx.textAlign = "center";
   const ax = DATA.axes || { q1_label: "q1", q2_label: "q2", q1_unit: DATA.units.x, q2_unit: DATA.units.theta };
-  mctx.fillText(`${ax.q2_label} (${ax.q2_unit})`, pr.x + pr.w / 2, mapCssH - 6);
+  const q2Step = nt > 1 ? Math.abs(DATA.theta_values[1] - DATA.theta_values[0]) : 0;
+  mctx.fillText(`${ax.q2_label} (${ax.q2_unit}, Δ=${fmtStep(q2Step)})`, pr.x + pr.w / 2, mapCssH - 6);
   mctx.textAlign = "left";
   mctx.fillText(DATA.theta_values[0].toFixed(0), pr.x, mapCssH - 6);
   mctx.textAlign = "right";
@@ -2316,10 +2573,10 @@ function renderPanelMap() {
   mctx.fillText(DATA.x_values[nx - 1].toFixed(0), pr.x - 5, pr.y + 9);
   mctx.fillText(DATA.x_values[0].toFixed(0), pr.x - 5, pr.y + pr.h);
 
+  const { wx, wt } = wrapFlags();
   if (minimalWps && minimalWps.length > 1) {
-    mctx.strokeStyle = "#ffffff"; mctx.lineWidth = 4;
-    mctx.beginPath();
-    minimalWps.forEach((w, i) => { const c = cellCenter(w.ix, w.it); i ? mctx.lineTo(c.cx, c.cy) : mctx.moveTo(c.cx, c.cy); });
+    mctx.strokeStyle = "#ffffff"; mctx.lineWidth = 4; mctx.lineJoin = "round";
+    traceWrappedPolyline(mctx, minimalWps, cellCenter, nx, nt, wx, wt);
     mctx.stroke();
     mctx.strokeStyle = "#1659b5"; mctx.lineWidth = 2;
     mctx.stroke();
@@ -2573,9 +2830,11 @@ function exportSweepPng() {
     g.beginPath(); g.moveTo(px, pad.top + ph); g.lineTo(px, pad.top + ph + 6); g.stroke();
     g.fillText(DATA.theta_values[it].toFixed(0), px, pad.top + ph + 22);
   }
+  const q1Step = nx > 1 ? Math.abs(DATA.x_values[1] - DATA.x_values[0]) : 0;
+  const q2Step = nt > 1 ? Math.abs(DATA.theta_values[1] - DATA.theta_values[0]) : 0;
   g.fillStyle = "#1f2328";
   g.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-  g.fillText(`${ax.q2_label} (${ax.q2_unit})`, pad.left + pw / 2, H - 18);
+  g.fillText(`${ax.q2_label} (${ax.q2_unit}, Δ=${fmtStep(q2Step)})`, pad.left + pw / 2, H - 18);
 
   g.fillStyle = "#57606a";
   g.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
@@ -2593,27 +2852,27 @@ function exportSweepPng() {
   g.fillStyle = "#1f2328";
   g.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
   g.textAlign = "center";
-  g.fillText(`${ax.q1_label} (${ax.q1_unit})`, 0, 0);
+  g.fillText(`${ax.q1_label} (${ax.q1_unit}, Δ=${fmtStep(q1Step)})`, 0, 0);
   g.restore();
 
-  // Overlay planned straight-line path if present
+  // Overlay planned straight-line path if present (wraparound-aware)
   if (minimalWps && minimalWps.length > 1) {
-    const ptXY = (w) => ({
-      x: pad.left + (w.it + 0.5) * (pw / nt),
-      y: pad.top + (nx - 1 - w.ix + 0.5) * (ph / nx),
+    const { wx, wt } = wrapFlags();
+    const ptXY = (ix, it) => ({
+      cx: pad.left + (it + 0.5) * (pw / nt),
+      cy: pad.top + (nx - 1 - ix + 0.5) * (ph / nx),
     });
     g.strokeStyle = "#ffffff"; g.lineWidth = 6; g.lineJoin = "round";
-    g.beginPath();
-    minimalWps.forEach((w, i) => { const p = ptXY(w); i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y); });
+    traceWrappedPolyline(g, minimalWps, ptXY, nx, nt, wx, wt);
     g.stroke();
     g.strokeStyle = "#1659b5"; g.lineWidth = 3;
     g.stroke();
     minimalWps.forEach((w, i) => {
-      const p = ptXY(w);
+      const p = ptXY(w.ix, w.it);
       const isEnd = i === 0 || i === minimalWps.length - 1;
       g.fillStyle = i === 0 ? "#1659b5" : (i === minimalWps.length - 1 ? "#1f2328" : "#ffffff");
       g.strokeStyle = "#1659b5"; g.lineWidth = 2;
-      g.beginPath(); g.arc(p.x, p.y, isEnd ? 8 : 6.5, 0, Math.PI * 2); g.fill(); g.stroke();
+      g.beginPath(); g.arc(p.cx, p.cy, isEnd ? 8 : 6.5, 0, Math.PI * 2); g.fill(); g.stroke();
     });
   }
 
@@ -2648,9 +2907,103 @@ function exportSweepJson() {
   );
 }
 
+function exportSweepCode(lang) {
+  if (!DATA) return;
+  const ax = DATA.axes || { q1_label: "Joint 1", q2_label: "Joint 2", q1_unit: DATA.units.x, q2_unit: DATA.units.theta };
+  const nx = DATA.x_values.length, nt = DATA.theta_values.length;
+  const q1Min = DATA.x_values[0], q1Max = DATA.x_values[nx - 1];
+  const q2Min = DATA.theta_values[0], q2Max = DATA.theta_values[nt - 1];
+  const q1Step = nx > 1 ? Number((Math.abs(q1Max - q1Min) / (nx - 1)).toFixed(6)) : 0;
+  const q2Step = nt > 1 ? Number((Math.abs(q2Max - q2Min) / (nt - 1)).toFixed(6)) : 0;
+  const q1Wrap = Boolean(ax.q1_wrap), q2Wrap = Boolean(ax.q2_wrap);
+
+  const boolRows = [];
+  for (let ix = 0; ix < nx; ix++) {
+    const row = [];
+    for (let it = 0; it < nt; it++) row.push(isUnsafe(ix, it));
+    boolRows.push(row);
+  }
+
+  if (lang === "java") {
+    const rowsTxt = boolRows.map(r => `        {${r.map(b => b ? "true" : "false").join(", ")}}`).join(",\n");
+    const src =
+`// Generated by Interference Checker
+// Axis 0 (rows): ${ax.q1_label} [${q1Min} .. ${q1Max}] ${ax.q1_unit} (step = ${q1Step}, N = ${nx}, wrap = ${q1Wrap})
+// Axis 1 (cols): ${ax.q2_label} [${q2Min} .. ${q2Max}] ${ax.q2_unit} (step = ${q2Step}, N = ${nt}, wrap = ${q2Wrap})
+// true = collision or within clearance margin, false = safe
+public final class InterferenceMap {
+    public static final double Q1_MIN = ${q1Min};
+    public static final double Q1_MAX = ${q1Max};
+    public static final double Q1_STEP = ${q1Step};
+    public static final boolean Q1_WRAP = ${q1Wrap};
+    public static final double Q2_MIN = ${q2Min};
+    public static final double Q2_MAX = ${q2Max};
+    public static final double Q2_STEP = ${q2Step};
+    public static final boolean Q2_WRAP = ${q2Wrap};
+
+    public static final boolean[][] COLLISION_MAP = {
+${rowsTxt}
+    };
+}
+`;
+    downloadBlob(new Blob([src], { type: "text/x-java-source;charset=utf-8" }), "InterferenceMap.java");
+  } else if (lang === "cpp") {
+    const rowsTxt = boolRows.map(r => `    {{${r.map(b => b ? "true" : "false").join(", ")}}}`).join(",\n");
+    const src =
+`#pragma once
+// Generated by Interference Checker
+// Axis 0 (rows): ${ax.q1_label} [${q1Min} .. ${q1Max}] ${ax.q1_unit} (step = ${q1Step}, N = ${nx}, wrap = ${q1Wrap})
+// Axis 1 (cols): ${ax.q2_label} [${q2Min} .. ${q2Max}] ${ax.q2_unit} (step = ${q2Step}, N = ${nt}, wrap = ${q2Wrap})
+// true = collision or within clearance margin, false = safe
+#include <array>
+
+namespace interference_map {
+inline constexpr double kQ1Min = ${q1Min};
+inline constexpr double kQ1Max = ${q1Max};
+inline constexpr double kQ1Step = ${q1Step};
+inline constexpr bool kQ1Wrap = ${q1Wrap};
+inline constexpr double kQ2Min = ${q2Min};
+inline constexpr double kQ2Max = ${q2Max};
+inline constexpr double kQ2Step = ${q2Step};
+inline constexpr bool kQ2Wrap = ${q2Wrap};
+
+inline constexpr std::array<std::array<bool, ${nt}>, ${nx}> kCollisionMap = {{
+${rowsTxt}
+}};
+}  // namespace interference_map
+`;
+    downloadBlob(new Blob([src], { type: "text/x-c++hdr;charset=utf-8" }), "interference_map.hpp");
+  } else {
+    const rowsTxt = boolRows.map(r => `    [${r.map(b => b ? "True" : "False").join(", ")}]`).join(",\n");
+    const src =
+`# Generated by Interference Checker
+# Axis 0 (rows): ${ax.q1_label} [${q1Min} .. ${q1Max}] ${ax.q1_unit} (step = ${q1Step}, N = ${nx}, wrap = ${q1Wrap})
+# Axis 1 (cols): ${ax.q2_label} [${q2Min} .. ${q2Max}] ${ax.q2_unit} (step = ${q2Step}, N = ${nt}, wrap = ${q2Wrap})
+# True = collision or within clearance margin, False = safe
+
+Q1_MIN = ${q1Min}
+Q1_MAX = ${q1Max}
+Q1_STEP = ${q1Step}
+Q1_WRAP = ${q1Wrap ? "True" : "False"}
+Q2_MIN = ${q2Min}
+Q2_MAX = ${q2Max}
+Q2_STEP = ${q2Step}
+Q2_WRAP = ${q2Wrap ? "True" : "False"}
+
+COLLISION_MAP: list[list[bool]] = [
+${rowsTxt}
+]
+`;
+    downloadBlob(new Blob([src], { type: "text/x-python;charset=utf-8" }), "interference_map.py");
+  }
+}
+
 document.getElementById("dlPngBtn").addEventListener("click", exportSweepPng);
 document.getElementById("dlCsvBtn").addEventListener("click", exportSweepCsv);
 document.getElementById("dlJsonBtn").addEventListener("click", exportSweepJson);
+document.getElementById("dlJavaBtn").addEventListener("click", () => exportSweepCode("java"));
+document.getElementById("dlCppBtn").addEventListener("click", () => exportSweepCode("cpp"));
+document.getElementById("dlPyBtn").addEventListener("click", () => exportSweepCode("python"));
 
 initOnshapeClientMessaging();
 initAuth();

@@ -399,3 +399,65 @@ def test_session_persistence_across_restart_and_bounded_json(tmp_path: Path) -> 
             assert fake_resp.closed is True
 
 
+def test_excluded_ranges_wraparound_and_step_metadata(tmp_path: Path) -> None:
+    """Verify excluded axis ranges mark cells colliding and axes metadata exposes step & wrap flags."""
+    asm, mvs = _sample_assembly_payload()
+    fake_client = _BatchedFakeOnshapeClient(asm, mvs)
+    app = create_app(cache_dir=str(tmp_path / "ex_cache"))
+    client = app.test_client()
+
+    with patch("interference_checker.server._make_onshape_client", return_value=fake_client):
+        r_sw = client.post(
+            "/api/sweep",
+            json={
+                "documentId": "a1b2c3",
+                "workspaceId": "d4e5f6",
+                "elementId": "112233",
+                "joint1_mate": "m_slider",
+                "joint2_mate": "m_rev",
+                "q1_min": 0.0,
+                "q1_max": 10.0,
+                "q1_steps": 6,
+                "q2_min": -180.0,
+                "q2_max": 180.0,
+                "q2_steps": 13,
+                "wrap_q1": True,  # ignored because joint1 is prismatic
+                "wrap_q2": True,  # honored because joint2 is revolute
+                "exclude_q1": "8..10",
+                "exclude_q2": "150..-150",  # wraparound exclusion covers >=150 and <=-150
+                "fast": True,
+                "clearance_margin": 0.0,
+            },
+        )
+        assert r_sw.status_code == 200, r_sw.get_data(as_text=True)
+        job_id = r_sw.get_json()["job_id"]
+
+        final = None
+        for _ in range(60):
+            rj = client.get(f"/api/jobs/{job_id}")
+            assert rj.status_code == 200
+            final = rj.get_json()
+            if final["status"] in ("done", "error"):
+                break
+            time.sleep(0.05)
+
+        assert final is not None and final["status"] == "done", final
+        p = final["payload"]
+        assert p["axes"]["q1_step"] == 2.0
+        assert p["axes"]["q2_step"] == 30.0
+        assert p["axes"]["q1_wrap"] is False
+        assert p["axes"]["q2_wrap"] is True
+        assert p["axes"]["q1_excluded"] == [[8.0, 10.0]]
+        assert p["axes"]["q2_excluded"] == [[150.0, -150.0]]
+
+        # Rows with q1 in [8, 10] (indices 4, 5) must be 100% colliding
+        assert all(v == 1 for v in p["collision_grid"][4])
+        assert all(v == 1 for v in p["collision_grid"][5])
+        # Cols with q2 in [-180, -150] (indices 0, 1) and [150, 180] (indices 11, 12) must be 100% colliding
+        for ix in range(6):
+            for it in (0, 1, 11, 12):
+                assert p["collision_grid"][ix][it] == 1
+        assert any("Excluded range" in lbl for lbl in p["pair_labels"])
+
+
+

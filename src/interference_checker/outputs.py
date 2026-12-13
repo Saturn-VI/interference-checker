@@ -383,6 +383,10 @@ def build_json_payload(
     units: UnitsConfig,
     *,
     kinematics: TwoDofKinematics | None = None,
+    q1_wrap: bool = False,
+    q2_wrap: bool = False,
+    q1_excluded: list[list[float]] | None = None,
+    q2_excluded: list[list[float]] | None = None,
 ) -> dict[str, Any]:
     conv = _convert_result_to_user_units(result, units, kinematics)
     xs, thetas, clearance, margin, meta = (
@@ -392,6 +396,13 @@ def build_json_payload(
         conv["margin"],
         conv["meta"],
     )
+    meta = dict(meta)
+    meta["q1_step"] = round(float(abs(xs[1] - xs[0])), 6) if len(xs) > 1 else 0.0
+    meta["q2_step"] = round(float(abs(thetas[1] - thetas[0])), 6) if len(thetas) > 1 else 0.0
+    meta["q1_wrap"] = bool(q1_wrap)
+    meta["q2_wrap"] = bool(q2_wrap)
+    meta["q1_excluded"] = list(q1_excluded or [])
+    meta["q2_excluded"] = list(q2_excluded or [])
 
     unsafe = result.collision_grid | result.margin_violation_grid
 
@@ -631,8 +642,18 @@ def write_png(
             linewidths=1.2,
         )
 
-    ax.set_xlabel(f"{meta['q2_label']} ({meta['q2_unit']})", fontsize=11, fontweight="bold")
-    ax.set_ylabel(f"{meta['q1_label']} ({meta['q1_unit']})", fontsize=11, fontweight="bold")
+    q1_step = round(float(abs(xs[1] - xs[0])), 4) if len(xs) > 1 else 0.0
+    q2_step = round(float(abs(thetas[1] - thetas[0])), 4) if len(thetas) > 1 else 0.0
+    ax.set_xlabel(
+        f"{meta['q2_label']} ({meta['q2_unit']}, Δ={q2_step:g})",
+        fontsize=11,
+        fontweight="bold",
+    )
+    ax.set_ylabel(
+        f"{meta['q1_label']} ({meta['q1_unit']}, Δ={q1_step:g})",
+        fontsize=11,
+        fontweight="bold",
+    )
     pct_safe = 100.0 * result.safe_poses / max(1, result.total_poses)
     pct_col = 100.0 * result.colliding_poses / max(1, result.total_poses)
     ax.set_title(
@@ -914,6 +935,39 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-variant-numeric: tabular-nums;
   }
   .slider-hdr strong { color: var(--os-text); font-weight: 600; }
+  details.fmt-details {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--os-divider);
+  }
+  details.fmt-details summary {
+    cursor: pointer;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--os-text-secondary);
+    user-select: none;
+  }
+  .format-info {
+    margin-top: 6px;
+    padding: 8px 10px;
+    background: var(--os-surface);
+    border: 1px solid var(--os-divider);
+    border-radius: var(--radius);
+    font-size: 11.5px;
+    color: var(--os-text-secondary);
+    line-height: 1.45;
+  }
+  .format-info dl { margin: 0; display: grid; grid-template-columns: 115px 1fr; gap: 4px 10px; }
+  .format-info dt { font-weight: 600; color: var(--os-text); }
+  .format-info dd { margin: 0; }
+  .format-info code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    background: var(--os-bg);
+    border: 1px solid var(--os-divider);
+    border-radius: 2px;
+    padding: 0 3px;
+  }
 </style>
 </head>
 <body>
@@ -941,11 +995,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button id="playPathBtn" disabled>Play path</button>
       <button id="clearPathBtn">Clear path</button>
       <button id="clearFilterBtn" style="display:none">Show all pairs</button>
-      <span style="margin-left:auto;display:inline-flex;gap:4px;align-items:center;">
-        <span class="hint" style="margin-right:2px;">Download:</span>
+      <span style="margin-left:auto;display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap;">
+        <span class="hint" style="margin-right:2px;">Export:</span>
         <button id="dlPngBtn">PNG</button>
         <button id="dlCsvBtn">CSV</button>
         <button id="dlJsonBtn">JSON</button>
+        <button id="dlJavaBtn">Java</button>
+        <button id="dlCppBtn">C++</button>
+        <button id="dlPyBtn">Python</button>
       </span>
     </div>
     <div class="canvas-wrap">
@@ -957,6 +1014,21 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <span><i class="swatch" style="background:#2da44e"></i>Safe</span>
       <span><i class="swatch" style="background:#1659b5"></i>Minimal straight-line path</span>
     </div>
+    <details class="fmt-details">
+      <summary>Download format info</summary>
+      <div class="format-info">
+        <dl>
+          <dt>PNG</dt>
+          <dd>High-res pixel-sharp 2D map with axis intervals (<code>Δ</code>), legend, stats, and any active path.</dd>
+          <dt>CSV</dt>
+          <dd>One row per pose: <code>q1, q2, colliding (0/1), margin_violation (0/1), clearance, colliding_pairs</code>.</dd>
+          <dt>JSON</dt>
+          <dd>Full payload with <code>axes</code> (units, step <code>Δ</code>, wraparound, excluded ranges), 2D grids, and <code>safe_theta_intervals_by_x</code>.</dd>
+          <dt>Java / C++ / Python</dt>
+          <dd>Drop-in file (<code>InterferenceMap.java</code>, <code>interference_map.hpp</code>, <code>interference_map.py</code>) with axis bounds, step size, wrap flags, and 2D boolean array <code>[q1_idx][q2_idx]</code> where <code>true</code> = collision <strong>or</strong> within clearance margin.</dd>
+        </dl>
+      </div>
+    </details>
   </div>
 
   <div class="card" id="vizCard">
@@ -1209,16 +1281,70 @@ function cellToCanvasCenter(ix, it) {
   };
 }
 
-// Conservative continuous line-of-sight check between two grid cells (never clips corners)
+const wrapX = Boolean(AX.q1_wrap);
+const wrapT = Boolean(AX.q2_wrap);
+const q1StepVal = nx > 1 ? Math.abs(xs[1] - xs[0]) : 0;
+const q2StepVal = nt > 1 ? Math.abs(thetas[1] - thetas[0]) : 0;
+function fmtStep(val) {
+  if (!Number.isFinite(val) || val <= 0) return "0";
+  return String(Number(val.toFixed(4)));
+}
+function wrappedDelta(a, b, n, wrap) {
+  let d = b - a;
+  if (wrap && n > 1) {
+    if (d > n / 2) d -= n;
+    else if (d < -n / 2) d += n;
+  }
+  return d;
+}
+function wrapIdx(v, n) {
+  return ((v % n) + n) % n;
+}
+function traceWrappedPolyline(g, wps, ptFn) {
+  g.beginPath();
+  for (let i = 0; i < wps.length - 1; i++) {
+    const a = wps[i], b = wps[i + 1];
+    const dx = wrappedDelta(a.ix, b.ix, nx, wrapX);
+    const dt = wrappedDelta(a.it, b.it, nt, wrapT);
+    const wraps = (dx !== b.ix - a.ix) || (dt !== b.it - a.it);
+    if (!wraps) {
+      const p0 = ptFn(a.ix, a.it), p1 = ptFn(b.ix, b.it);
+      g.moveTo(p0.cx, p0.cy);
+      g.lineTo(p1.cx, p1.cy);
+    } else {
+      const steps = Math.max(4, Math.ceil(Math.hypot(dx, dt) * 2));
+      let pFx = a.ix, pFt = a.it;
+      const p0 = ptFn(pFx, pFt);
+      g.moveTo(p0.cx, p0.cy);
+      for (let s = 1; s <= steps; s++) {
+        const f = s / steps;
+        let fx = a.ix + f * dx, ft = a.it + f * dt;
+        if (wrapX) fx = ((fx % nx) + nx) % nx;
+        if (wrapT) ft = ((ft % nt) + nt) % nt;
+        const pt = ptFn(fx, ft);
+        if (Math.abs(fx - pFx) > nx * 0.5 || Math.abs(ft - pFt) > nt * 0.5) {
+          g.moveTo(pt.cx, pt.cy);
+        } else {
+          g.lineTo(pt.cx, pt.cy);
+        }
+        pFx = fx; pFt = ft;
+      }
+    }
+  }
+}
+
+// Conservative continuous line-of-sight check between two grid cells (never clips corners, wraparound-aware)
 function lineOfSight(ix0, it0, ix1, it1) {
-  const dx = ix1 - ix0;
-  const dt = it1 - it0;
+  const dx = wrappedDelta(ix0, ix1, nx, wrapX);
+  const dt = wrappedDelta(it0, it1, nt, wrapT);
   const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dt)) * 1.5));
   let prevIx = ix0, prevIt = it0;
   for (let s = 0; s <= steps; s++) {
     const f = s / steps;
-    const rix = Math.round(ix0 + f * dx);
-    const rit = Math.round(it0 + f * dt);
+    let rix = Math.round(ix0 + f * dx);
+    let rit = Math.round(it0 + f * dt);
+    if (wrapX) rix = wrapIdx(rix, nx);
+    if (wrapT) rit = wrapIdx(rit, nt);
     if (rix < 0 || rix >= nx || rit < 0 || rit >= nt || isUnsafe(rix, rit)) return false;
     // Guard diagonal cell transitions so segments never sneak through touching obstacle corners
     if (rix !== prevIx && rit !== prevIt) {
@@ -1298,7 +1424,10 @@ function minimizeStraightSegments(rawPts) {
       // Prune if even 1 extra segment cannot beat current best segment count at j
       if (dpSeg[i] + 1 > dpSeg[j]) continue;
       const pj = pts[j];
-      const segLen = Math.hypot(pj.ix - pi.ix, pj.it - pi.it);
+      const segLen = Math.hypot(
+        wrappedDelta(pi.ix, pj.ix, nx, wrapX),
+        wrappedDelta(pi.it, pj.it, nt, wrapT)
+      );
       if (dpSeg[i] + 1 === dpSeg[j] && dpLen[i] + segLen >= dpLen[j] - 1e-6) continue;
       if (lineOfSight(pi.ix, pi.it, pj.ix, pj.it)) {
         dpSeg[j] = dpSeg[i] + 1;
@@ -1377,14 +1506,18 @@ function tryCollapseThreeToTwo(wps) {
   return cur;
 }
 
-// Search globally for the shortest collision-free 2-segment path Start -> M -> Goal
+// Search globally for the shortest collision-free 2-segment path Start -> M -> Goal (wraparound-aware)
 function findBestTwoSegmentPath(start, goal) {
   let bestM = null;
   let bestLen = Infinity;
 
-  const tryM = (ix, it) => {
+  const tryM = (ixRaw, itRaw) => {
+    const ix = wrapX ? wrapIdx(ixRaw, nx) : ixRaw;
+    const it = wrapT ? wrapIdx(itRaw, nt) : itRaw;
     if (ix < 0 || ix >= nx || it < 0 || it >= nt || isUnsafe(ix, it)) return;
-    const len = Math.hypot(ix - start.ix, it - start.it) + Math.hypot(goal.ix - ix, goal.it - it);
+    const len =
+      Math.hypot(wrappedDelta(start.ix, ix, nx, wrapX), wrappedDelta(start.it, it, nt, wrapT)) +
+      Math.hypot(wrappedDelta(ix, goal.ix, nx, wrapX), wrappedDelta(it, goal.it, nt, wrapT));
     if (len >= bestLen - 1e-6) return;
     if (lineOfSight(start.ix, start.it, ix, it) && lineOfSight(ix, it, goal.ix, goal.it)) {
       bestLen = len;
@@ -1459,7 +1592,7 @@ function findMinimalStraightPath(start, goal) {
   const sKey = key(start.ix, start.it);
   const gKey = key(goal.ix, goal.it);
   gScore[sKey] = 0;
-  heap.push(sKey, Math.hypot(goal.ix - start.ix, goal.it - start.it));
+  heap.push(sKey, Math.hypot(wrappedDelta(start.ix, goal.ix, nx, wrapX), wrappedDelta(start.it, goal.it, nt, wrapT)));
 
   const dirs = [
     [-1, 0, 1], [1, 0, 1], [0, -1, 1], [0, 1, 1],
@@ -1476,7 +1609,9 @@ function findMinimalStraightPath(start, goal) {
     const curG = gScore[cur];
 
     for (let d = 0; d < 8; d++) {
-      const nix = cix + dirs[d][0], nit = cit + dirs[d][1];
+      let nix = cix + dirs[d][0], nit = cit + dirs[d][1];
+      if (wrapX) nix = wrapIdx(nix, nx);
+      if (wrapT) nit = wrapIdx(nit, nt);
       if (nix < 0 || nix >= nx || nit < 0 || nit >= nt) continue;
       if (isUnsafe(nix, nit)) continue;
       if (d >= 4 && (isUnsafe(cix, nit) || isUnsafe(nix, cit))) continue;
@@ -1486,7 +1621,7 @@ function findMinimalStraightPath(start, goal) {
       if (ng < gScore[nk]) {
         gScore[nk] = ng;
         cameFrom[nk] = cur;
-        heap.push(nk, ng + Math.hypot(goal.ix - nix, goal.it - nit));
+        heap.push(nk, ng + Math.hypot(wrappedDelta(nix, goal.ix, nx, wrapX), wrappedDelta(nit, goal.it, nt, wrapT)));
       }
     }
   }
@@ -1546,7 +1681,7 @@ function render2D() {
     ctx.stroke();
     ctx.fillText(thetas[it].toFixed(0), px, PAD.top + plotH + 17);
   }
-  ctx.fillText(`${AX.q2_label} (${AX.q2_unit})`, PAD.left + plotW / 2, mapCssH - 8);
+  ctx.fillText(`${AX.q2_label} (${AX.q2_unit}, Δ=${fmtStep(q2StepVal)}${wrapT ? ", wrap" : ""})`, PAD.left + plotW / 2, mapCssH - 8);
 
   ctx.textAlign = "right";
   const yTickCount = Math.min(7, nx);
@@ -1564,44 +1699,29 @@ function render2D() {
   ctx.translate(15, PAD.top + plotH / 2);
   ctx.rotate(-Math.PI / 2);
   ctx.textAlign = "center";
-  ctx.fillText(`${AX.q1_label} (${AX.q1_unit})`, 0, 0);
+  ctx.fillText(`${AX.q1_label} (${AX.q1_unit}, Δ=${fmtStep(q1StepVal)}${wrapX ? ", wrap" : ""})`, 0, 0);
   ctx.restore();
 
   // Direct dashed reference line when path has >1 segment
   if (pathStart && pathGoal && minimalWaypoints && minimalWaypoints.length > 2) {
-    const s = cellToCanvasCenter(pathStart.ix, pathStart.it);
-    const g = cellToCanvasCenter(pathGoal.ix, pathGoal.it);
     ctx.strokeStyle = "rgba(31,35,40,0.45)";
     ctx.setLineDash([5, 5]);
     ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(s.cx, s.cy);
-    ctx.lineTo(g.cx, g.cy);
+    traceWrappedPolyline(ctx, [pathStart, pathGoal], cellToCanvasCenter);
     ctx.stroke();
     ctx.setLineDash([]);
   }
 
-  // Minimal straight-line segments + numbered waypoints
+  // Minimal straight-line segments + numbered waypoints (wraparound-aware)
   if (minimalWaypoints && minimalWaypoints.length > 1) {
     ctx.strokeStyle = "#ffffff";
     ctx.lineWidth = 5;
     ctx.lineJoin = "round";
-    ctx.beginPath();
-    minimalWaypoints.forEach((pt, idx) => {
-      const c = cellToCanvasCenter(pt.ix, pt.it);
-      if (idx === 0) ctx.moveTo(c.cx, c.cy);
-      else ctx.lineTo(c.cx, c.cy);
-    });
+    traceWrappedPolyline(ctx, minimalWaypoints, cellToCanvasCenter);
     ctx.stroke();
 
     ctx.strokeStyle = "#1659b5";
     ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    minimalWaypoints.forEach((pt, idx) => {
-      const c = cellToCanvasCenter(pt.ix, pt.it);
-      if (idx === 0) ctx.moveTo(c.cx, c.cy);
-      else ctx.lineTo(c.cx, c.cy);
-    });
     ctx.stroke();
 
     minimalWaypoints.forEach((pt, idx) => {
@@ -1800,20 +1920,27 @@ function samplePathAt(frac) {
   let totLen = 0;
   for (let i = 0; i < minimalWaypoints.length - 1; i++) {
     const a = minimalWaypoints[i], b = minimalWaypoints[i + 1];
-    // Weight x and theta normalized to [0,1] so animation speed looks natural across both axes
-    const d = Math.hypot((b.ix - a.ix) / Math.max(1, nx - 1), (b.it - a.it) / Math.max(1, nt - 1));
+    const dix = wrappedDelta(a.ix, b.ix, nx, wrapX);
+    const dit = wrappedDelta(a.it, b.it, nt, wrapT);
+    const d = Math.hypot(dix / Math.max(1, nx - 1), dit / Math.max(1, nt - 1));
     segLens.push(d);
     totLen += d;
   }
+  const q1Span = nx > 1 ? (xs[nx - 1] - xs[0]) : 0;
+  const q2Span = nt > 1 ? (thetas[nt - 1] - thetas[0]) : 0;
   let target = Math.max(0, Math.min(1, frac)) * totLen;
   for (let i = 0; i < segLens.length; i++) {
     if (target <= segLens[i] || i === segLens.length - 1) {
       const t = segLens[i] > 1e-9 ? Math.max(0, Math.min(1, target / segLens[i])) : 0;
       const a = minimalWaypoints[i], b = minimalWaypoints[i + 1];
-      const ix = a.ix + t * (b.ix - a.ix);
-      const it = a.it + t * (b.it - a.it);
-      const xVal = xs[a.ix] + t * (xs[b.ix] - xs[a.ix]);
-      const thVal = thetas[a.it] + t * (thetas[b.it] - thetas[a.it]);
+      const dix = wrappedDelta(a.ix, b.ix, nx, wrapX);
+      const dit = wrappedDelta(a.it, b.it, nt, wrapT);
+      let ix = a.ix + t * dix;
+      let it = a.it + t * dit;
+      if (wrapX) ix = ((ix % nx) + nx) % nx;
+      if (wrapT) it = ((it % nt) + nt) % nt;
+      const xVal = xs[0] + (nx > 1 ? (ix / (nx - 1)) * q1Span : 0);
+      const thVal = thetas[0] + (nt > 1 ? (it / (nt - 1)) * q2Span : 0);
       return { ix, it, xVal, thVal };
     }
     target -= segLens[i];
@@ -2447,7 +2574,7 @@ document.getElementById("dlPngBtn").addEventListener("click", () => {
   }
   g.fillStyle = "#1f2328";
   g.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-  g.fillText(`${AX.q2_label} (${AX.q2_unit})`, pad.left + pw / 2, H - 18);
+  g.fillText(`${AX.q2_label} (${AX.q2_unit}, Δ=${fmtStep(q2StepVal)}${wrapT ? ", wrap" : ""})`, pad.left + pw / 2, H - 18);
 
   g.fillStyle = "#57606a";
   g.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
@@ -2465,26 +2592,25 @@ document.getElementById("dlPngBtn").addEventListener("click", () => {
   g.fillStyle = "#1f2328";
   g.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
   g.textAlign = "center";
-  g.fillText(`${AX.q1_label} (${AX.q1_unit})`, 0, 0);
+  g.fillText(`${AX.q1_label} (${AX.q1_unit}, Δ=${fmtStep(q1StepVal)}${wrapX ? ", wrap" : ""})`, 0, 0);
   g.restore();
 
   if (minimalWaypoints && minimalWaypoints.length > 1) {
-    const ptXY = (w) => ({
-      x: pad.left + (w.it + 0.5) * (pw / nt),
-      y: pad.top + (nx - 1 - w.ix + 0.5) * (ph / nx),
+    const ptXY = (ix, it) => ({
+      cx: pad.left + (it + 0.5) * (pw / nt),
+      cy: pad.top + (nx - 1 - ix + 0.5) * (ph / nx),
     });
     g.strokeStyle = "#ffffff"; g.lineWidth = 6; g.lineJoin = "round";
-    g.beginPath();
-    minimalWaypoints.forEach((w, i) => { const p = ptXY(w); i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y); });
+    traceWrappedPolyline(g, minimalWaypoints, ptXY);
     g.stroke();
     g.strokeStyle = "#1659b5"; g.lineWidth = 3;
     g.stroke();
     minimalWaypoints.forEach((w, i) => {
-      const p = ptXY(w);
+      const p = ptXY(w.ix, w.it);
       const isEnd = i === 0 || i === minimalWaypoints.length - 1;
       g.fillStyle = i === 0 ? "#1659b5" : (i === minimalWaypoints.length - 1 ? "#1f2328" : "#ffffff");
       g.strokeStyle = "#1659b5"; g.lineWidth = 2;
-      g.beginPath(); g.arc(p.x, p.y, isEnd ? 8 : 6.5, 0, Math.PI * 2); g.fill(); g.stroke();
+      g.beginPath(); g.arc(p.cx, p.cy, isEnd ? 8 : 6.5, 0, Math.PI * 2); g.fill(); g.stroke();
     });
   }
 
@@ -2514,6 +2640,97 @@ document.getElementById("dlJsonBtn").addEventListener("click", () => {
     "interference_map.json"
   );
 });
+
+function exportViewerCode(lang) {
+  const q1Min = xs[0], q1Max = xs[nx - 1];
+  const q2Min = thetas[0], q2Max = thetas[nt - 1];
+  const q1Step = nx > 1 ? Number((Math.abs(q1Max - q1Min) / (nx - 1)).toFixed(6)) : 0;
+  const q2Step = nt > 1 ? Number((Math.abs(q2Max - q2Min) / (nt - 1)).toFixed(6)) : 0;
+
+  const boolRows = [];
+  for (let ix = 0; ix < nx; ix++) {
+    const row = [];
+    for (let it = 0; it < nt; it++) row.push(isUnsafe(ix, it));
+    boolRows.push(row);
+  }
+
+  if (lang === "java") {
+    const rowsTxt = boolRows.map(r => `        {${r.map(b => b ? "true" : "false").join(", ")}}`).join(",\n");
+    const src =
+`// Generated by Interference Checker
+// Axis 0 (rows): ${AX.q1_label} [${q1Min} .. ${q1Max}] ${AX.q1_unit} (step = ${q1Step}, N = ${nx}, wrap = ${wrapX})
+// Axis 1 (cols): ${AX.q2_label} [${q2Min} .. ${q2Max}] ${AX.q2_unit} (step = ${q2Step}, N = ${nt}, wrap = ${wrapT})
+// true = collision or within clearance margin, false = safe
+public final class InterferenceMap {
+    public static final double Q1_MIN = ${q1Min};
+    public static final double Q1_MAX = ${q1Max};
+    public static final double Q1_STEP = ${q1Step};
+    public static final boolean Q1_WRAP = ${wrapX};
+    public static final double Q2_MIN = ${q2Min};
+    public static final double Q2_MAX = ${q2Max};
+    public static final double Q2_STEP = ${q2Step};
+    public static final boolean Q2_WRAP = ${wrapT};
+
+    public static final boolean[][] COLLISION_MAP = {
+${rowsTxt}
+    };
+}
+`;
+    _downloadBlob(new Blob([src], { type: "text/x-java-source;charset=utf-8" }), "InterferenceMap.java");
+  } else if (lang === "cpp") {
+    const rowsTxt = boolRows.map(r => `    {{${r.map(b => b ? "true" : "false").join(", ")}}}`).join(",\n");
+    const src =
+`#pragma once
+// Generated by Interference Checker
+// Axis 0 (rows): ${AX.q1_label} [${q1Min} .. ${q1Max}] ${AX.q1_unit} (step = ${q1Step}, N = ${nx}, wrap = ${wrapX})
+// Axis 1 (cols): ${AX.q2_label} [${q2Min} .. ${q2Max}] ${AX.q2_unit} (step = ${q2Step}, N = ${nt}, wrap = ${wrapT})
+// true = collision or within clearance margin, false = safe
+#include <array>
+
+namespace interference_map {
+inline constexpr double kQ1Min = ${q1Min};
+inline constexpr double kQ1Max = ${q1Max};
+inline constexpr double kQ1Step = ${q1Step};
+inline constexpr bool kQ1Wrap = ${wrapX};
+inline constexpr double kQ2Min = ${q2Min};
+inline constexpr double kQ2Max = ${q2Max};
+inline constexpr double kQ2Step = ${q2Step};
+inline constexpr bool kQ2Wrap = ${wrapT};
+
+inline constexpr std::array<std::array<bool, ${nt}>, ${nx}> kCollisionMap = {{
+${rowsTxt}
+}};
+}  // namespace interference_map
+`;
+    _downloadBlob(new Blob([src], { type: "text/x-c++hdr;charset=utf-8" }), "interference_map.hpp");
+  } else {
+    const rowsTxt = boolRows.map(r => `    [${r.map(b => b ? "True" : "False").join(", ")}]`).join(",\n");
+    const src =
+`# Generated by Interference Checker
+# Axis 0 (rows): ${AX.q1_label} [${q1Min} .. ${q1Max}] ${AX.q1_unit} (step = ${q1Step}, N = ${nx}, wrap = ${wrapX})
+# Axis 1 (cols): ${AX.q2_label} [${q2Min} .. ${q2Max}] ${AX.q2_unit} (step = ${q2Step}, N = ${nt}, wrap = ${wrapT})
+# True = collision or within clearance margin, False = safe
+
+Q1_MIN = ${q1Min}
+Q1_MAX = ${q1Max}
+Q1_STEP = ${q1Step}
+Q1_WRAP = ${wrapX ? "True" : "False"}
+Q2_MIN = ${q2Min}
+Q2_MAX = ${q2Max}
+Q2_STEP = ${q2Step}
+Q2_WRAP = ${wrapT ? "True" : "False"}
+
+COLLISION_MAP: list[list[bool]] = [
+${rowsTxt}
+]
+`;
+    _downloadBlob(new Blob([src], { type: "text/x-python;charset=utf-8" }), "interference_map.py");
+  }
+}
+
+document.getElementById("dlJavaBtn").addEventListener("click", () => exportViewerCode("java"));
+document.getElementById("dlCppBtn").addEventListener("click", () => exportViewerCode("cpp"));
+document.getElementById("dlPyBtn").addEventListener("click", () => exportViewerCode("python"));
 
 showPose(lockedCell);
 render2D();
