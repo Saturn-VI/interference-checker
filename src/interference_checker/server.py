@@ -2364,6 +2364,109 @@ function lineOfSight(ix0, it0, ix1, it1) {
   return true;
 }
 
+function collapsePanelCorners(wps) {
+  if (!wps || wps.length <= 2) return wps;
+  const nx = DATA.x_values.length, nt = DATA.theta_values.length;
+  const { wx, wt } = wrapFlags();
+  let cur = wps.slice();
+  let improved = true;
+  while (improved && cur.length >= 3) {
+    improved = false;
+    for (let i = 0; i + 2 < cur.length; i++) {
+      if (lineOfSight(cur[i].ix, cur[i].it, cur[i + 2].ix, cur[i + 2].it)) {
+        cur.splice(i + 1, 1);
+        improved = true;
+        break;
+      }
+    }
+    if (improved) continue;
+
+    const idxs = [];
+    for (let i = 0; i + 3 < cur.length; i++) {
+      const b = cur[i + 1], c = cur[i + 2];
+      idxs.push([Math.hypot(wrappedDelta(b.ix, c.ix, nx, wx), wrappedDelta(b.it, c.it, nt, wt)), i]);
+    }
+    idxs.sort((u, v) => u[0] - v[0]);
+
+    for (const [, i] of idxs) {
+      const A = cur[i], B = cur[i + 1], C = cur[i + 2], D = cur[i + 3];
+      let bestM = null, bestLen = Infinity;
+      const tryM = (ixRaw, itRaw) => {
+        const ix = wx ? wrapIdx(Math.round(ixRaw), nx) : Math.round(ixRaw);
+        const it = wt ? wrapIdx(Math.round(itRaw), nt) : Math.round(itRaw);
+        if (ix < 0 || ix >= nx || it < 0 || it >= nt || isUnsafe(ix, it)) return;
+        const len =
+          Math.hypot(wrappedDelta(A.ix, ix, nx, wx), wrappedDelta(A.it, it, nt, wt)) +
+          Math.hypot(wrappedDelta(ix, D.ix, nx, wx), wrappedDelta(it, D.it, nt, wt));
+        if (len >= bestLen - 1e-6) return;
+        if (lineOfSight(A.ix, A.it, ix, it) && lineOfSight(ix, it, D.ix, D.it)) {
+          bestLen = len; bestM = { ix, it };
+        }
+      };
+
+      const dBCx = wrappedDelta(B.ix, C.ix, nx, wx), dBCt = wrappedDelta(B.it, C.it, nt, wt);
+      const midX = B.ix + 0.5 * dBCx, midT = B.it + 0.5 * dBCt;
+      tryM(midX, midT); tryM(B.ix, C.it); tryM(C.ix, B.it); tryM(A.ix, D.it); tryM(D.ix, A.it);
+
+      const a1 = wrappedDelta(A.ix, B.ix, nx, wx), b1 = wrappedDelta(A.it, B.it, nt, wt);
+      const cRelX = a1 + dBCx, cRelT = b1 + dBCt;
+      const a2 = wrappedDelta(C.ix, D.ix, nx, wx), b2 = wrappedDelta(C.it, D.it, nt, wt);
+      const det = a1 * b2 - b1 * a2;
+      const anchors = [[midX, midT]];
+      if (Math.abs(det) > 1e-6) {
+        const t = (cRelX * b2 - cRelT * a2) / det;
+        if (Math.abs(t) < 20) {
+          const intX = A.ix + t * a1, intT = A.it + t * b1;
+          tryM(intX, intT);
+          anchors.push([intX, intT]);
+        }
+      }
+      const bcLen = Math.hypot(dBCx, dBCt);
+      if (bcLen > 1e-6) {
+        const nx_ = -dBCt / bcLen, nt_ = dBCx / bcLen;
+        for (const r of [1, 2, 3, 4, 6, 8, 12, 16, 22]) {
+          tryM(midX + r * nx_, midT + r * nt_);
+          tryM(midX - r * nx_, midT - r * nt_);
+        }
+      }
+      for (const [ax0, at0] of anchors) {
+        for (const r of [1, 2, 3, 5, 8, 12, 18]) {
+          for (const [dx, dt] of [[-r,0],[r,0],[0,-r],[0,r],[-r,-r],[-r,r],[r,-r],[r,r]]) {
+            tryM(ax0 + dx, at0 + dt);
+          }
+        }
+      }
+      if (!bestM) {
+        const ptsX = [A.ix, B.ix, C.ix, D.ix], ptsT = [A.it, B.it, C.it, D.it];
+        const xLo = Math.max(0, Math.min(...ptsX) - 14), xHi = Math.min(nx - 1, Math.max(...ptsX) + 14);
+        const tLo = Math.max(0, Math.min(...ptsT) - 14), tHi = Math.min(nt - 1, Math.max(...ptsT) + 14);
+        for (let a = 0; a < 10; a++) {
+          const ix = xLo + (a / 9) * (xHi - xLo);
+          for (let b = 0; b < 10; b++) tryM(ix, tLo + (b / 9) * (tHi - tLo));
+        }
+      }
+      if (bestM) {
+        for (const step of [4, 2, 1]) {
+          let moved = true;
+          while (moved) {
+            moved = false;
+            const c = bestM;
+            for (const [dx, dt] of [[-step,0],[step,0],[0,-step],[0,step],[-step,-step],[-step,step],[step,-step],[step,step]]) {
+              const prev = bestLen;
+              tryM(c.ix + dx, c.it + dt);
+              if (bestLen < prev - 1e-6) moved = true;
+            }
+          }
+        }
+        cur.splice(i + 1, 2, bestM);
+        improved = true;
+        break;
+      }
+    }
+  }
+  return cur;
+}
+
 function findMinimalPath(start, goal) {
   const nx = DATA.x_values.length, nt = DATA.theta_values.length;
   const { wx, wt } = wrapFlags();
@@ -2427,7 +2530,7 @@ function findMinimalPath(start, goal) {
         while (j > i + 1 && !lineOfSight(raw[i].ix, raw[i].it, raw[j].ix, raw[j].it)) j--;
         out.push(raw[j]); i = j;
       }
-      return out;
+      return collapsePanelCorners(out);
     }
     open.delete(cur); closed[cur] = 1;
     const cix = Math.floor(cur / nt), cit = cur % nt;

@@ -1447,14 +1447,14 @@ function minimizeStraightSegments(rawPts) {
   return out.reverse();
 }
 
-// Try to eliminate extra segments further by sliding intermediate waypoints along free space
+// Eliminate redundant turns & tiny bevel stubs (e.g. rounded obstacle peaks) by collapsing A-B-C-D -> A-M-D
 function tryCollapseThreeToTwo(wps) {
   if (!wps || wps.length <= 2) return wps;
   let cur = wps.slice();
   let improved = true;
   while (improved && cur.length >= 3) {
     improved = false;
-    // Try direct skip first
+    // 1) Try direct 2->1 skip first
     for (let i = 0; i + 2 < cur.length; i++) {
       if (lineOfSight(cur[i].ix, cur[i].it, cur[i + 2].ix, cur[i + 2].it)) {
         cur.splice(i + 1, 1);
@@ -1464,39 +1464,111 @@ function tryCollapseThreeToTwo(wps) {
     }
     if (improved) continue;
 
-    // For any 4 consecutive waypoints A-B-C-D (3 segments), check if a single corner M
-    // on the bounding rays or intersection of lines AB & CD can replace B & C (3 -> 2 segments!)
+    // 2) For every 4 consecutive waypoints A-B-C-D (shortest middle segment B-C first!),
+    //    search for a single free-space corner M replacing B & C (3 -> 2 segments).
+    const idxs = [];
     for (let i = 0; i + 3 < cur.length; i++) {
+      const b = cur[i + 1], c = cur[i + 2];
+      const lenBC = Math.hypot(
+        wrappedDelta(b.ix, c.ix, nx, wrapX),
+        wrappedDelta(b.it, c.it, nt, wrapT)
+      );
+      idxs.push([lenBC, i]);
+    }
+    idxs.sort((u, v) => u[0] - v[0]);
+
+    for (const [, i] of idxs) {
       const A = cur[i], B = cur[i + 1], C = cur[i + 2], D = cur[i + 3];
       let bestM = null, bestLen = Infinity;
-      // Candidate M points: midpoint of B-C, projections, and line intersection of AB & CD
-      const cands = [
-        { ix: Math.round((B.ix + C.ix) / 2), it: Math.round((B.it + C.it) / 2) },
-        { ix: B.ix, it: C.it },
-        { ix: C.ix, it: B.it },
-        { ix: A.ix, it: D.it },
-        { ix: D.ix, it: A.it },
-      ];
-      // Line intersection of AB and CD
-      const a1 = B.ix - A.ix, b1 = B.it - A.it;
-      const a2 = D.ix - C.ix, b2 = D.it - C.it;
+
+      const tryM = (ixRaw, itRaw) => {
+        const ix = wrapX ? wrapIdx(Math.round(ixRaw), nx) : Math.round(ixRaw);
+        const it = wrapT ? wrapIdx(Math.round(itRaw), nt) : Math.round(itRaw);
+        if (ix < 0 || ix >= nx || it < 0 || it >= nt || isUnsafe(ix, it)) return;
+        const len =
+          Math.hypot(wrappedDelta(A.ix, ix, nx, wrapX), wrappedDelta(A.it, it, nt, wrapT)) +
+          Math.hypot(wrappedDelta(ix, D.ix, nx, wrapX), wrappedDelta(it, D.it, nt, wrapT));
+        if (len >= bestLen - 1e-6) return;
+        if (lineOfSight(A.ix, A.it, ix, it) && lineOfSight(ix, it, D.ix, D.it)) {
+          bestLen = len;
+          bestM = { ix, it };
+        }
+      };
+
+      const dBCx = wrappedDelta(B.ix, C.ix, nx, wrapX);
+      const dBCt = wrappedDelta(B.it, C.it, nt, wrapT);
+      const midX = B.ix + 0.5 * dBCx;
+      const midT = B.it + 0.5 * dBCt;
+
+      // Exact L-corners and midpoint
+      tryM(midX, midT);
+      tryM(B.ix, C.it);
+      tryM(C.ix, B.it);
+      tryM(A.ix, D.it);
+      tryM(D.ix, A.it);
+
+      // Ray intersection of AB and CD (in wrapped coordinates anchored at A)
+      const a1 = wrappedDelta(A.ix, B.ix, nx, wrapX), b1 = wrappedDelta(A.it, B.it, nt, wrapT);
+      const cRelX = a1 + dBCx, cRelT = b1 + dBCt;
+      const a2 = wrappedDelta(C.ix, D.ix, nx, wrapX), b2 = wrappedDelta(C.it, D.it, nt, wrapT);
       const det = a1 * b2 - b1 * a2;
+      const anchors = [[midX, midT]];
       if (Math.abs(det) > 1e-6) {
-        const t = ((C.ix - A.ix) * b2 - (C.it - A.it) * a2) / det;
-        const mix = Math.round(A.ix + t * a1);
-        const mit = Math.round(A.it + t * b1);
-        if (mix >= 0 && mix < nx && mit >= 0 && mit < nt) {
-          cands.push({ ix: mix, it: mit });
+        const t = (cRelX * b2 - cRelT * a2) / det;
+        if (Math.abs(t) < 20) {
+          const intX = A.ix + t * a1, intT = A.it + t * b1;
+          tryM(intX, intT);
+          anchors.push([intX, intT]);
         }
       }
-      for (const M of cands) {
-        if (M.ix < 0 || M.ix >= nx || M.it < 0 || M.it >= nt || isUnsafe(M.ix, M.it)) continue;
-        if (lineOfSight(A.ix, A.it, M.ix, M.it) && lineOfSight(M.ix, M.it, D.ix, D.it)) {
-          const len = Math.hypot(M.ix - A.ix, M.it - A.it) + Math.hypot(D.ix - M.ix, D.it - M.it);
-          if (len < bestLen) { bestLen = len; bestM = M; }
+
+      // Outward normal rays from midpoint of B-C (lifts apex cleanly off rounded obstacle tips)
+      const bcLen = Math.hypot(dBCx, dBCt);
+      if (bcLen > 1e-6) {
+        const nx_ = -dBCt / bcLen, nt_ = dBCx / bcLen;
+        for (const r of [1, 2, 3, 4, 6, 8, 12, 16, 22]) {
+          tryM(midX + r * nx_, midT + r * nt_);
+          tryM(midX - r * nx_, midT - r * nt_);
         }
       }
+
+      // Local ring & neighborhood search around both apex intersection and B-C midpoint
+      for (const [ax0, at0] of anchors) {
+        for (const r of [1, 2, 3, 5, 8, 12, 18]) {
+          for (const [dx, dt] of [[-r,0],[r,0],[0,-r],[0,r],[-r,-r],[-r,r],[r,-r],[r,r]]) {
+            tryM(ax0 + dx, at0 + dt);
+          }
+        }
+      }
+
+      // Coarse padded sweep around A-B-C-D if still uncollapsed
+      if (!bestM) {
+        const ptsX = [A.ix, B.ix, C.ix, D.ix], ptsT = [A.it, B.it, C.it, D.it];
+        const xLo = Math.max(0, Math.min(...ptsX) - 14), xHi = Math.min(nx - 1, Math.max(...ptsX) + 14);
+        const tLo = Math.max(0, Math.min(...ptsT) - 14), tHi = Math.min(nt - 1, Math.max(...ptsT) + 14);
+        const gs = 10;
+        for (let a = 0; a < gs; a++) {
+          const ix = xLo + (a / (gs - 1)) * (xHi - xLo);
+          for (let b = 0; b < gs; b++) {
+            tryM(ix, tLo + (b / (gs - 1)) * (tHi - tLo));
+          }
+        }
+      }
+
       if (bestM) {
+        // Tighten M back toward the obstacle boundary for shortest clean path
+        for (const step of [4, 2, 1]) {
+          let moved = true;
+          while (moved) {
+            moved = false;
+            const c = bestM;
+            for (const [dx, dt] of [[-step,0],[step,0],[0,-step],[0,step],[-step,-step],[-step,step],[step,-step],[step,step]]) {
+              const prev = bestLen;
+              tryM(c.ix + dx, c.it + dt);
+              if (bestLen < prev - 1e-6) moved = true;
+            }
+          }
+        }
         cur.splice(i + 1, 2, bestM);
         improved = true;
         break;
