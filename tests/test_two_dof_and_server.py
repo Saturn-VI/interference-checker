@@ -461,3 +461,72 @@ def test_excluded_ranges_wraparound_and_step_metadata(tmp_path: Path) -> None:
 
 
 
+
+
+def test_assembly_definition_cache_microversion_and_identity() -> None:
+    """Sweeps reuse the definition fetched by /api/inspect only while the document microversion is
+    unchanged, never across users, and immutable (microversion) refs skip the freshness probe."""
+    import json as _json
+
+    import interference_checker.server as srv
+    from interference_checker.onshape import parse_onshape_url
+
+    asm, _ = _sample_assembly_payload()
+
+    class _Client:
+        def __init__(self) -> None:
+            self.def_calls = 0
+            self.mv_calls = 0
+            self.current_mv = "mv1"
+
+        def get_assembly_definition_bytes(self, ref, **kwargs) -> bytes:
+            self.def_calls += 1
+            body = dict(asm)
+            body["rootAssembly"] = dict(asm["rootAssembly"], documentMicroversion=self.current_mv)
+            return _json.dumps(body).encode()
+
+        def get_current_microversion(self, ref) -> str:
+            self.mv_calls += 1
+            return self.current_mv
+
+    srv._ASM_CACHE.clear()
+    ref_w = parse_onshape_url("https://cad.onshape.com/documents/a1b2/w/c3d4/e/e5f6")
+    c = _Client()
+    a1 = srv._fetch_assembly_json(c, ref_w, "s:alice")
+    assert c.def_calls == 1
+    a2 = srv._get_assembly_json(c, ref_w, "s:alice")
+    assert (c.def_calls, c.mv_calls) == (1, 1)
+    assert a2 == a1
+
+    # Another user never sees alice's cached definition.
+    srv._get_assembly_json(c, ref_w, "s:bob")
+    assert c.def_calls == 2
+
+    # Any document edit (new microversion) forces a fresh fetch.
+    c.current_mv = "mv2"
+    a3 = srv._get_assembly_json(c, ref_w, "s:alice")
+    assert c.def_calls == 3
+    assert a3["rootAssembly"]["documentMicroversion"] == "mv2"
+
+    # Immutable microversion refs are reused without probing.
+    ref_m = parse_onshape_url("https://cad.onshape.com/documents/a1b2/m/ffff/e/e5f6")
+    srv._fetch_assembly_json(c, ref_m, "s:alice")
+    probes = c.mv_calls
+    srv._get_assembly_json(c, ref_m, "s:alice")
+    assert c.mv_calls == probes and c.def_calls == 4
+
+    # Clients without a freshness probe always refetch.
+    class _NoProbe:
+        def __init__(self) -> None:
+            self.def_calls = 0
+
+        def get_assembly_definition_bytes(self, ref, **kwargs) -> bytes:
+            self.def_calls += 1
+            return _json.dumps(asm).encode()
+
+    np_c = _NoProbe()
+    srv._fetch_assembly_json(np_c, ref_w, "apikey")
+    srv._get_assembly_json(np_c, ref_w, "apikey")
+    assert np_c.def_calls == 2
+    assert len(srv._ASM_CACHE) <= srv._ASM_CACHE_MAX
+    srv._ASM_CACHE.clear()

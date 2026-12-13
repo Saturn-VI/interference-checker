@@ -227,6 +227,75 @@ def _make_onshape_client(base_url: str) -> OnshapeClient:
     )
 
 
+def _cache_identity() -> str:
+    """Per-user identity for server-side caches (never share Onshape data across sessions)."""
+    token_id = _resolve_session_token()
+    if token_id and token_id in _SESSIONS:
+        return f"s:{token_id}"
+    return "apikey"
+
+
+# ---------------------------------------------------------------------------
+# Short-lived assembly-definition cache: lets a sweep reuse the definition that /api/inspect
+# fetched moments earlier (gzipped, ~10x smaller than the JSON). Workspace refs are only reused
+# if the document's current microversion is unchanged (any edit, including moving parts, makes a
+# new microversion); version/microversion refs are immutable.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _AsmCacheEntry:
+    raw_gz: bytes
+    microversion: str
+    stored_at: float
+
+
+_ASM_CACHE: dict[tuple[str, ...], _AsmCacheEntry] = {}
+_ASM_CACHE_LOCK = threading.Lock()
+_ASM_CACHE_MAX = 4
+_ASM_CACHE_TTL_S = 15 * 60.0
+
+
+def _asm_cache_key(identity: str, ref: OnshapeDocumentRef) -> tuple[str, ...]:
+    return (identity, ref.base_url, ref.did, ref.wvm, ref.wvmid, ref.eid)
+
+
+def _fetch_assembly_json(client: Any, ref: OnshapeDocumentRef, identity: str) -> dict[str, Any]:
+    """Fetch the assembly definition (1 API call) and remember it for a following sweep."""
+    if hasattr(client, "get_assembly_definition_bytes"):
+        raw = client.get_assembly_definition_bytes(ref)
+        asm = json.loads(raw)
+    else:
+        asm = client.get_assembly_definition(ref)
+        raw = json.dumps(asm, separators=(",", ":")).encode("utf-8")
+    mv = str((asm.get("rootAssembly") or {}).get("documentMicroversion") or "")
+    if mv:
+        entry = _AsmCacheEntry(raw_gz=gzip.compress(raw, compresslevel=3), microversion=mv, stored_at=time.time())
+        with _ASM_CACHE_LOCK:
+            _ASM_CACHE[_asm_cache_key(identity, ref)] = entry
+            while len(_ASM_CACHE) > _ASM_CACHE_MAX:
+                oldest = min(_ASM_CACHE, key=lambda k: _ASM_CACHE[k].stored_at)
+                _ASM_CACHE.pop(oldest, None)
+    return asm
+
+
+def _get_assembly_json(client: Any, ref: OnshapeDocumentRef, identity: str) -> dict[str, Any]:
+    """Reuse a recent cached definition when provably unchanged; otherwise fetch it fresh."""
+    key = _asm_cache_key(identity, ref)
+    with _ASM_CACHE_LOCK:
+        entry = _ASM_CACHE.get(key)
+    if entry is not None and time.time() - entry.stored_at <= _ASM_CACHE_TTL_S:
+        fresh = ref.wvm != "w"
+        if not fresh and hasattr(client, "get_current_microversion"):
+            try:
+                fresh = client.get_current_microversion(ref) == entry.microversion
+            except Exception:
+                fresh = False
+        if fresh:
+            return json.loads(gzip.decompress(entry.raw_gz))
+    return _fetch_assembly_json(client, ref, identity)
+
+
 def _ref_from_params(
     *,
     url: str | None = None,
@@ -645,7 +714,11 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
         cfg.onshape.arm_mate = request.args.get("joint2Mate", "")
 
         try:
-            insp = inspect_onshape_assembly(cfg, client=client, fetch_mate_limits=True)
+            asm_json = _fetch_assembly_json(client, ref, _cache_identity())
+            insp = inspect_onshape_assembly(
+                cfg, client=client, fetch_mate_limits=True, assembly_json=asm_json
+            )
+            del asm_json
         except (OnshapeAPIError, ValueError) as exc:
             raise _APIError(400, str(exc)) from exc
 
@@ -736,6 +809,7 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
             server=body.server,
         )
         client = _make_onshape_client(ref.base_url)
+        identity = _cache_identity()
 
         job_id = uuid.uuid4().hex[:12]
         job = SweepJob(job_id=job_id, status="loading", stage="Inspecting assembly & fetching meshes...")
@@ -779,7 +853,11 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                     job.progress = 0.45 * (done / max(1, total))
                     job.stage = f"Loading meshes ({done}/{total}): {name}"
 
-                model, insp = load_onshape_model(cfg, client=client, progress_callback=_dl_prog)
+                asm_json = _get_assembly_json(client, ref, identity)
+                model, insp = load_onshape_model(
+                    cfg, client=client, progress_callback=_dl_prog, assembly_json=asm_json
+                )
+                del asm_json
                 kin = model.kinematics
 
                 u1 = default_unit_for_kind(kin.joint1.kind, cfg.units.x)
@@ -1803,11 +1881,13 @@ let minimalWps = null;
 const PICK_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="4.5" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`;
 
 function handleUnauthorized(msg) {
+  const hadToken = !!sessionToken;
   sessionToken = "";
   sessionStorage.removeItem("ic_session_token");
   document.getElementById("authCard").classList.remove("hidden");
   document.getElementById("setupCard").classList.add("hidden");
-  showError(msg || "Session expired. Please sign in with Onshape again.");
+  // First-time visitors (no token yet) just see the Sign In card, not an error.
+  showError(hadToken ? (msg || "Session expired. Please sign in with Onshape again.") : null);
 }
 
 function getOnshapeOrigin() {
@@ -2092,7 +2172,7 @@ async function inspectAssembly() {
   inspText.textContent = "Reading assembly mates…";
   inspWrap.classList.remove("hidden");
   const slowTimer = setTimeout(() => {
-    inspText.textContent = "Fetching mate limits from assembly & subassemblies…";
+    inspText.textContent = "Still reading assembly definition (large robots take a few seconds)…";
   }, 1800);
 
   try {
@@ -2139,6 +2219,14 @@ async function inspectAssembly() {
 }
 
 async function initAuth() {
+  // With a document context, go straight to /api/inspect (1 round trip instead of 2):
+  // a 401 there reveals the Sign In card via handleUnauthorized().
+  if (QP.get("documentId") || QP.get("url")) {
+    document.getElementById("authCard").classList.add("hidden");
+    document.getElementById("setupCard").classList.remove("hidden");
+    await inspectAssembly();
+    return;
+  }
   try {
     const r = await fetch("/api/auth/status", { headers: authHeaders() });
     const st = await r.json();

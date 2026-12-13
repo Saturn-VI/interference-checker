@@ -21,6 +21,15 @@ def _identity_flat(tx: float = 0.0, ty: float = 0.0, tz: float = 0.0) -> list[fl
     return m.reshape(-1).tolist()
 
 
+def _rotated_flat(angle_rad: float, axis, point, tx: float, ty: float, tz: float) -> list[float]:
+    import trimesh.transformations as tft
+
+    m = tft.rotation_matrix(angle_rad, axis, point=point) @ np.array(
+        [[1, 0, 0, tx], [0, 1, 0, ty], [0, 0, 1, tz], [0, 0, 0, 1]], dtype=np.float64
+    )
+    return m.reshape(-1).tolist()
+
+
 def _box_stl_bytes(extents=(0.1, 0.1, 0.1)) -> bytes:
     mesh = trimesh.creation.box(extents=extents)
     buf = io.BytesIO()
@@ -101,7 +110,12 @@ def _sample_assembly_payload() -> tuple[dict, list[dict]]:
                 {"path": ["inst_chassis", "p_frame"], "transform": _identity_flat(0, 0, 0.1), "fixed": True},
                 {"path": ["inst_chassis", "p_bumper"], "transform": _identity_flat(0.4, 0, 0.1), "fixed": False},
                 {"path": ["inst_elev"], "transform": _identity_flat(0.05, 0, 0.30), "fixed": False},
-                {"path": ["inst_arm"], "transform": _identity_flat(0.30, 0, 0.30), "fixed": False},
+                # Arm rotated +20 deg about the Arm Pivot axis (0, -1, 0) through (0.10, 0, 0.30)
+                {
+                    "path": ["inst_arm"],
+                    "transform": _rotated_flat(math.radians(20.0), [0, -1, 0], [0.10, 0, 0.30], 0.30, 0, 0.30),
+                    "fixed": False,
+                },
                 {"path": ["inst_claw"], "transform": _identity_flat(0.55, 0, 0.30), "fixed": False},
             ],
             "features": [
@@ -213,8 +227,9 @@ def _sample_assembly_payload() -> tuple[dict, list[dict]]:
             {"documentId": "doc1", "elementId": "ps1", "partId": "P_ARM", "bodyType": "solid"},
         ],
     }
+    # Geometrically consistent with the mated CS frames above (elevator 0.20 m above the frame).
     mate_values = [
-        {"mateId": "m_slider", "mateName": "Elevator Slider", "translationZ": 0.15},
+        {"mateId": "m_slider", "mateName": "Elevator Slider", "translationZ": 0.20},
         {"mateId": "m_rev", "mateName": "Arm Pivot", "rotationZ": math.radians(20.0)},
     ]
     return asm, mate_values
@@ -250,8 +265,12 @@ def test_inspect_and_load_onshape_assembly(tmp_path: Path) -> None:
     # Arm pivot = inst_elev transform (0.05, 0, 0.30) + matedCS origin (0.05, 0, 0) = (0.10, 0, 0.30)
     assert np.allclose(insp.kinematics.arm_pivot, [0.10, 0.0, 0.30])
     assert np.allclose(insp.kinematics.arm_axis, [0.0, -1.0, 0.0])
-    assert np.isclose(insp.kinematics.initial_x_m, 0.15)
+    assert np.isclose(insp.kinematics.initial_x_m, 0.20)
     assert np.isclose(insp.kinematics.initial_theta_rad, math.radians(20.0))
+    # Locally derived mate values match the (slow) server-side /matevalues path
+    insp_api = inspect_onshape_assembly(cfg, client=client, fetch_mate_values=True)
+    assert np.isclose(insp_api.kinematics.initial_x_m, insp.kinematics.initial_x_m, atol=1e-12)
+    assert np.isclose(insp_api.kinematics.initial_theta_rad, insp.kinematics.initial_theta_rad, atol=1e-12)
 
     groups = {occ.full_name: occ.group for occ in insp.occurrences}
     assert groups["Chassis Subassembly <1> / Frame <1>"] == "static"
@@ -403,3 +422,151 @@ def test_tessellated_body_formats_and_mem_cache_invalidation(tmp_path: Path) -> 
     clear_mesh_cache()
 
 
+
+
+# ---------------------------------------------------------------------------
+# Local mate values / limits from the assembly definition (no /matevalues or /features calls)
+# ---------------------------------------------------------------------------
+
+
+def _cs_dict(frame: np.ndarray) -> dict:
+    return {
+        "origin": frame[:3, 3].tolist(),
+        "xAxis": frame[:3, 0].tolist(),
+        "yAxis": frame[:3, 1].tolist(),
+        "zAxis": frame[:3, 2].tolist(),
+    }
+
+
+def _random_rigid(rng: np.random.Generator) -> np.ndarray:
+    import trimesh.transformations as tft
+
+    m = tft.random_rotation_matrix(rng.random(3))
+    m[:3, 3] = rng.uniform(-1.0, 1.0, 3)
+    return m
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_derive_mate_values_matches_constructed_pose(seed: int) -> None:
+    """Build two occurrences whose mated CS frames differ by exactly (translationZ=d, rotationZ=theta)
+    and check the locally derived values recover them for every movable mate type, incl. near +-pi."""
+    import trimesh.transformations as tft
+
+    from interference_checker.onshape import _derive_mate_values
+
+    rng = np.random.default_rng(seed)
+    for theta in (rng.uniform(-math.pi, math.pi), math.pi - 1e-6, -math.pi + 1e-6, 0.0):
+        d = float(rng.uniform(-0.5, 0.5))
+        occ0, occ1 = _random_rigid(rng), _random_rigid(rng)
+        cs1_local = _random_rigid(rng)
+        world1 = occ1 @ cs1_local
+        world0 = world1 @ tft.rotation_matrix(theta, [0, 0, 1]) @ tft.translation_matrix([0, 0, d])
+        cs0_local = np.linalg.inv(occ0) @ world0
+        ents = [
+            {"matedOccurrence": ["a"], "matedCS": _cs_dict(cs0_local)},
+            {"matedOccurrence": ["b"], "matedCS": _cs_dict(cs1_local)},
+        ]
+        occs = {("p", "a"): occ0, ("p", "b"): occ1}
+        tz, rz = _derive_mate_values("CYLINDRICAL", ents, ("p",), occs)
+        assert math.isclose(tz, d, abs_tol=1e-9)
+        assert math.isclose(math.remainder(rz - theta, 2 * math.pi), 0.0, abs_tol=1e-9)
+        assert _derive_mate_values("SLIDER", ents, ("p",), occs)[1] is None
+        assert _derive_mate_values("REVOLUTE", ents, ("p",), occs)[0] is None
+        assert _derive_mate_values("FASTENED", ents, ("p",), occs) == (None, None)
+        assert _derive_mate_values("SLIDER", ents[:1], ("p",), occs) == (None, None)
+
+
+class _CountingClient(_FakeOnshapeClient):
+    def __init__(self, assembly_json: dict, mate_values: list[dict]) -> None:
+        super().__init__(assembly_json, mate_values)
+        self.calls: list[str] = []
+        self.features_payload: dict = {"features": []}
+
+    def get_assembly_definition(self, ref, **kwargs):
+        self.calls.append("definition")
+        return self._asm
+
+    def get_mate_values(self, ref, **kwargs):
+        self.calls.append("matevalues")
+        return self._mv
+
+    def get_assembly_features(self, **kwargs):
+        self.calls.append("features")
+        return self.features_payload
+
+
+def test_inspect_uses_one_api_call_with_definition_limits_and_rigid_rule() -> None:
+    import copy
+
+    asm, mvs = _sample_assembly_payload()
+    asm = copy.deepcopy(asm)
+    feats = asm["rootAssembly"]["features"]
+    feats[0]["featureData"]["mateLimits"] = {"limitZMin": -0.6, "limitZMax": 0.01}
+    feats[1]["featureData"]["mateLimits"] = {"limitAxialZMin": -1.0}
+    feats[2]["featureData"]["mateLimits"] = {}
+    # A revolute mate inside a RIGID subassembly: /matevalues omits these, so must we.
+    sub = asm["subAssemblies"][0]
+    sub["isRigid"] = True
+    sub["features"] = [
+        {
+            "id": "m_sub_rev",
+            "featureType": "mate",
+            "suppressed": False,
+            "featureData": {
+                "name": "Bumper Hinge",
+                "mateType": "REVOLUTE",
+                "mateLimits": {},
+                "matedEntities": [
+                    {"matedOccurrence": ["p_bumper"], "matedCS": _cs_dict(np.eye(4))},
+                    {"matedOccurrence": ["p_frame"], "matedCS": _cs_dict(np.eye(4))},
+                ],
+            },
+        }
+    ]
+
+    client = _CountingClient(asm, mvs)
+    cfg = AppConfig(source="onshape")
+    cfg.onshape.url = "https://cad.onshape.com/documents/a1b2/w/c3d4/e/e5f6"
+    insp = inspect_onshape_assembly(cfg, client=client, fetch_mate_limits=True)
+    assert client.calls == ["definition"]
+
+    by_name = {m.name: m for m in insp.mates}
+    assert (by_name["Elevator Slider"].limit_min_si, by_name["Elevator Slider"].limit_max_si) == (-0.6, 0.01)
+    assert (by_name["Arm Pivot"].limit_min_si, by_name["Arm Pivot"].limit_max_si) == (-1.0, None)
+    assert np.isclose(by_name["Elevator Slider"].translation_z, 0.20)
+    assert np.isclose(by_name["Arm Pivot"].rotation_z, math.radians(20.0))
+    assert by_name["Bumper Hinge"].rotation_z is None  # rigid ancestor -> no value, like /matevalues
+
+    # Making the subassembly flexible exposes its value.
+    sub["isRigid"] = False
+    insp_flex = inspect_onshape_assembly(cfg, client=_CountingClient(asm, mvs))
+    assert {m.name: m for m in insp_flex.mates}["Bumper Hinge"].rotation_z == 0.0
+
+    # Pre-fetched definition -> zero API calls.
+    c0 = _CountingClient(asm, mvs)
+    inspect_onshape_assembly(cfg, client=c0, fetch_mate_limits=True, assembly_json=asm)
+    assert c0.calls == []
+
+
+def test_inspect_falls_back_to_features_without_definition_limits() -> None:
+    asm, mvs = _sample_assembly_payload()  # no `mateLimits` keys at all (older payload shape)
+    client = _CountingClient(asm, mvs)
+    client.features_payload = {
+        "features": [
+            {
+                "featureId": "m_slider",
+                "parameters": [
+                    {"parameterId": "mateType", "value": "SLIDER"},
+                    {"parameterId": "limitsEnabled", "value": True},
+                    {"parameterId": "limitZMin", "isNull": False, "expression": "-25 in", "value": 0.0},
+                    {"parameterId": "limitZMax", "isNull": False, "expression": "0 in", "value": 0.0},
+                ],
+            }
+        ]
+    }
+    cfg = AppConfig(source="onshape")
+    cfg.onshape.url = "https://cad.onshape.com/documents/a1b2/w/c3d4/e/e5f6"
+    insp = inspect_onshape_assembly(cfg, client=client, fetch_mate_limits=True)
+    assert client.calls == ["definition", "features"]
+    slider = next(m for m in insp.mates if m.name == "Elevator Slider")
+    assert np.isclose(slider.limit_min_si, -0.635) and np.isclose(slider.limit_max_si, 0.0)

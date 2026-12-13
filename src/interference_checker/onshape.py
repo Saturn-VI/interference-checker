@@ -13,6 +13,7 @@ from urllib.parse import quote, urlparse
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import struct
@@ -240,6 +241,23 @@ class OnshapeClient:
             resp.close()
         return json.loads(raw)
 
+    def get_assembly_definition_bytes(
+        self,
+        ref: OnshapeDocumentRef,
+        *,
+        configuration: str | None = None,
+        include_non_solids: bool = False,
+    ) -> bytes:
+        """Raw assembly definition JSON bytes (mate features + limits included; no mate connectors)."""
+        path = f"/api/v6/assemblies/d/{ref.did}/{ref.wvm}/{ref.wvmid}/e/{ref.eid}"
+        params: dict[str, Any] = {
+            "includeMateFeatures": "true",
+            "includeNonSolids": "true" if include_non_solids else "false",
+        }
+        if configuration:
+            params["configuration"] = configuration
+        return self._request("GET", path, params=params).content
+
     def get_assembly_definition(
         self,
         ref: OnshapeDocumentRef,
@@ -247,15 +265,18 @@ class OnshapeClient:
         configuration: str | None = None,
         include_non_solids: bool = False,
     ) -> dict[str, Any]:
-        path = f"/api/v6/assemblies/d/{ref.did}/{ref.wvm}/{ref.wvmid}/e/{ref.eid}"
-        params: dict[str, Any] = {
-            "includeMateFeatures": "true",
-            "includeMateConnectors": "true",
-            "includeNonSolids": "true" if include_non_solids else "false",
-        }
-        if configuration:
-            params["configuration"] = configuration
-        return self._request("GET", path, params=params).json()
+        return json.loads(
+            self.get_assembly_definition_bytes(
+                ref, configuration=configuration, include_non_solids=include_non_solids
+            )
+        )
+
+    def get_current_microversion(self, ref: OnshapeDocumentRef) -> str | None:
+        """Current document microversion for a workspace/version ref (tiny, fast freshness probe)."""
+        path = f"/api/v6/documents/d/{ref.did}/{ref.wvm}/{ref.wvmid}/currentmicroversion"
+        data = self._request("GET", path, max_retries=1).json()
+        mv = data.get("microversion") if isinstance(data, dict) else None
+        return str(mv) if mv else None
 
     def get_assembly_features(
         self,
@@ -410,6 +431,8 @@ class MateInfo:
     scope_prefix: tuple[str, ...] = ()
     scope_name: str = "<ROOT>"
     scope_doc_ref: tuple[str, str, str, str, str | None] | None = None  # (did, wvm, wvmid, eid, cfg)
+    # True when the assembly definition carried a `mateLimits` field for this mate (even if empty).
+    limits_from_definition: bool = False
 
 
 @dataclass
@@ -459,6 +482,66 @@ def _mated_cs_to_world(
     if norm > 1e-12:
         z_world = z_world / norm
     return origin_h[:3], z_world
+
+
+def _mated_cs_frame(mated_cs: dict[str, Any], occ_transform: np.ndarray) -> np.ndarray:
+    frame = np.eye(4, dtype=np.float64)
+    frame[:3, 0] = np.asarray(mated_cs["xAxis"], dtype=np.float64).reshape(3)
+    frame[:3, 1] = np.asarray(mated_cs["yAxis"], dtype=np.float64).reshape(3)
+    frame[:3, 2] = np.asarray(mated_cs["zAxis"], dtype=np.float64).reshape(3)
+    frame[:3, 3] = np.asarray(mated_cs["origin"], dtype=np.float64).reshape(3)
+    return occ_transform @ frame
+
+
+# Mate types whose current DOF values are derived locally (the only ones the sweep/panel consume).
+_DERIVED_VALUE_MATE_TYPES = {"SLIDER": (True, False), "REVOLUTE": (False, True), "CYLINDRICAL": (True, True)}
+
+
+def _derive_mate_values(
+    mate_type: str,
+    entities: list[dict[str, Any]],
+    prefix: tuple[str, ...],
+    occ_transforms: dict[tuple[str, ...], np.ndarray],
+) -> tuple[float | None, float | None]:
+    """Compute Onshape `/matevalues` `translationZ` / `rotationZ` locally from the definition.
+
+    The mate value is the pose of the first mated CS expressed in the second mated CS
+    (`F1^-1 @ F0`): translation along its Z axis and rotation about it. This reproduces
+    `/matevalues` bit-for-bit (to ~1e-12) without the slow server-side mate solve.
+    """
+    want = _DERIVED_VALUE_MATE_TYPES.get(mate_type.upper())
+    if want is None or len(entities) < 2:
+        return None, None
+    frames = []
+    for ent in entities[:2]:
+        cs = ent.get("matedCS")
+        path = prefix + tuple(ent.get("matedOccurrence", []))
+        if not cs or path not in occ_transforms:
+            return None, None
+        frames.append(_mated_cs_frame(cs, occ_transforms[path]))
+    f0, f1 = frames
+    rel_rot = f1[:3, :3].T @ f0[:3, :3]
+    rel_t = f1[:3, :3].T @ (f0[:3, 3] - f1[:3, 3])
+    tz = float(rel_t[2]) if want[0] else None
+    rz = float(math.atan2(rel_rot[1, 0], rel_rot[0, 0])) if want[1] else None
+    return tz, rz
+
+
+def _limits_from_definition(mate_type: str, mate_limits: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Read enabled SI mate limits from a definition `featureData.mateLimits` dict."""
+    mt = mate_type.upper()
+    if mt == "SLIDER":
+        keys = ("limitZMin", "limitZMax")
+    elif mt in ("REVOLUTE", "CYLINDRICAL"):
+        # Cylindrical mates are exposed as rotational joints in the panel, so use the axial limits.
+        keys = ("limitAxialZMin", "limitAxialZMax")
+    else:
+        return None, None
+    out: list[float | None] = []
+    for k in keys:
+        v = mate_limits.get(k)
+        out.append(float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None)
+    return out[0], out[1]
 
 
 def _matches_pattern_list(text: str, patterns: list[str]) -> bool:
@@ -629,12 +712,17 @@ def _find_mate_by_name(mates: list[MateInfo], query: str, preferred_types: set[s
 
 def _parse_assembly_structure(
     assembly_json: dict[str, Any],
-    mate_values: list[dict[str, Any]],
+    mate_values: list[dict[str, Any]] | None = None,
     *,
     include_hidden: bool = False,
     include_standard_content: bool = False,
 ) -> tuple[list[LeafOccurrence], list[MateInfo], dict[tuple[str, ...], np.ndarray], list[tuple[tuple[str, ...], tuple[str, ...]]]]:
-    """Parse Onshape getAssemblyDefinition JSON into leaf part occurrences, mates, and rigid links."""
+    """Parse Onshape getAssemblyDefinition JSON into leaf part occurrences, mates, and rigid links.
+
+    When `mate_values` is `None`, mate DOF values are derived locally from the definition's mated
+    coordinate systems (`_derive_mate_values`) for every mate whose ancestor subassemblies are all
+    flexible — exactly the set `/matevalues` reports — so no extra API call is needed.
+    """
     root = assembly_json["rootAssembly"]
     sub_defs = assembly_json.get("subAssemblies", [])
 
@@ -667,7 +755,7 @@ def _parse_assembly_structure(
     # with fallback by bare mateId/featureId for simpler/legacy payloads.
     mv_by_scoped_id: dict[tuple[tuple[str, ...], str], dict[str, Any]] = {}
     mv_by_id: dict[str, dict[str, Any]] = {}
-    for mv in mate_values:
+    for mv in mate_values or ():
         fid = str(mv.get("featureId") or mv.get("mateId") or "")
         if not fid:
             continue
@@ -685,6 +773,7 @@ def _parse_assembly_structure(
         prefix: tuple[str, ...],
         name_prefix: list[str],
         scope_doc_ref: tuple[str, str, str, str, str | None],
+        in_rigid: bool,
     ) -> None:
         scope_label = " / ".join(name_prefix) if name_prefix else "<ROOT>"
         for feat in asm_obj.get("features", []):
@@ -719,9 +808,25 @@ def _parse_assembly_structure(
                             )
                             break
 
-                mv = mv_by_scoped_id.get((prefix, m_id)) or (
-                    mv_by_id.get(m_id) if not prefix else {}
-                ) or {}
+                if mate_values is None:
+                    if in_rigid or suppressed:
+                        d_tz, d_rz = None, None
+                    else:
+                        d_tz, d_rz = _derive_mate_values(m_type, entities, prefix, occ_transforms)
+                    mv = {}
+                    if d_tz is not None:
+                        mv["translationZ"] = d_tz
+                    if d_rz is not None:
+                        mv["rotationZ"] = d_rz
+                else:
+                    mv = mv_by_scoped_id.get((prefix, m_id)) or (
+                        mv_by_id.get(m_id) if not prefix else {}
+                    ) or {}
+                raw_limits = fdata.get("mateLimits")
+                has_def_limits = isinstance(raw_limits, dict)
+                lim_min, lim_max = (
+                    _limits_from_definition(m_type, raw_limits) if has_def_limits else (None, None)
+                )
                 mates.append(
                     MateInfo(
                         mate_id=m_id,
@@ -744,6 +849,9 @@ def _parse_assembly_structure(
                         scope_prefix=prefix,
                         scope_name=scope_label,
                         scope_doc_ref=scope_doc_ref,
+                        limit_min_si=lim_min,
+                        limit_max_si=lim_max,
+                        limits_from_definition=has_def_limits,
                     )
                 )
             elif ftype == "mateGroup" and not suppressed:
@@ -760,8 +868,9 @@ def _parse_assembly_structure(
         path_prefix: tuple[str, ...],
         name_prefix: list[str],
         scope_doc_ref: tuple[str, str, str, str, str | None],
+        in_rigid: bool = False,
     ) -> None:
-        _collect_features(asm_obj, path_prefix, name_prefix, scope_doc_ref)
+        _collect_features(asm_obj, path_prefix, name_prefix, scope_doc_ref, in_rigid)
 
         for inst in asm_obj.get("instances", []):
             if inst.get("suppressed", False):
@@ -783,7 +892,13 @@ def _parse_assembly_structure(
                     sub_wvm = "m" if dmv else ("v" if dv else "m")
                     sub_wvmid = dmv or dv or str(root.get("documentMicroversion", ""))
                     sub_cfg = None if cfg in ("", "default") else cfg
-                    _walk(sub, cur_path, cur_names, (did, sub_wvm, sub_wvmid, eid, sub_cfg))
+                    _walk(
+                        sub,
+                        cur_path,
+                        cur_names,
+                        (did, sub_wvm, sub_wvmid, eid, sub_cfg),
+                        in_rigid or bool(sub.get("isRigid", False)),
+                    )
             elif inst_type == "Part":
                 occ = occ_map.get(cur_path)
                 if occ is None:
@@ -1257,20 +1372,33 @@ def inspect_onshape_assembly(
     client: OnshapeClient | None = None,
     *,
     fetch_mate_limits: bool = False,
+    fetch_mate_values: bool = False,
+    assembly_json: dict[str, Any] | None = None,
 ) -> AssemblyInspection:
-    """Fetch assembly metadata + mates from Onshape without downloading STL meshes."""
+    """Fetch assembly metadata + mates from Onshape without downloading STL meshes.
+
+    Costs exactly ONE Onshape API call (the assembly definition) by default, or zero when a
+    pre-fetched `assembly_json` is supplied: mate values are derived from the definition's mated
+    coordinate systems and mate limits come from its `mateLimits` fields. `fetch_mate_values=True`
+    restores the slow server-side `/matevalues` call (~7 s on large robots).
+    """
     if not config.onshape.url:
         raise ValueError("onshape.url must be set in configuration")
     ref = parse_onshape_url(config.onshape.url, default_base_url=config.onshape.base_url)
     api = client or OnshapeClient(base_url=ref.base_url)
 
-    asm_json = api.get_assembly_definition(
-        ref,
-        configuration=config.onshape.configuration,
+    asm_json = (
+        assembly_json
+        if assembly_json is not None
+        else api.get_assembly_definition(
+            ref,
+            configuration=config.onshape.configuration,
+        )
     )
-    mate_values = api.get_mate_values(
-        ref,
-        configuration=config.onshape.configuration,
+    mate_values = (
+        api.get_mate_values(ref, configuration=config.onshape.configuration)
+        if fetch_mate_values
+        else None
     )
 
     leaves, mates, occ_transforms, mate_group_links = _parse_assembly_structure(
@@ -1280,7 +1408,8 @@ def inspect_onshape_assembly(
         include_standard_content=config.onshape.include_standard_content,
     )
 
-    if fetch_mate_limits:
+    # Older API payloads without `featureData.mateLimits` fall back to per-scope `/features` calls.
+    if fetch_mate_limits and not any(m.limits_from_definition for m in mates):
         _populate_mate_limits(
             mates,
             ref,
@@ -1571,11 +1700,13 @@ def load_onshape_model(
     config: AppConfig,
     client: OnshapeClient | None = None,
     progress_callback: Any | None = None,
+    *,
+    assembly_json: dict[str, Any] | None = None,
 ) -> tuple[RobotModel, AssemblyInspection]:
     """Load an Onshape Assembly into a ready-to-sweep `RobotModel`, caching part STLs."""
     ref = parse_onshape_url(config.onshape.url, default_base_url=config.onshape.base_url)
     api = client or OnshapeClient(base_url=ref.base_url)
-    inspection = inspect_onshape_assembly(config, client=api)
+    inspection = inspect_onshape_assembly(config, client=api, assembly_json=assembly_json)
 
     if inspection.kinematics is None:
         raise ValueError(
