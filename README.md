@@ -100,16 +100,20 @@ Supports **any 2-DOF mechanism** (`SLIDER` + `REVOLUTE`, double arm `REVOLUTE` +
 ### Local Dev Mode (uses your existing `.env` API keys)
 
 ```bash
-uv run interference-checker serve --port 8000
+uv run interference-checker serve --port 8002
 # Open in your browser (or pass ?url=<your-onshape-assembly-url>):
-# http://127.0.0.1:8000/panel
+# http://127.0.0.1:8002/panel
 ```
 
-### Live Inside Onshape (OAuth2 + HTTPS Tunnel)
+### Live Inside Onshape (OAuth2 + HTTPS / Gunicorn + Nginx)
 
-1. Expose your local server via HTTPS (e.g. `ngrok http 8000` or Cloudflare Tunnel) or deploy to a container host.
+1. Expose your server via HTTPS (e.g. Nginx + Cloudflare or tunnel) using Gunicorn with 1 worker + threads (preserves in-memory OAuth sessions, job state, and mesh caches):
+   ```bash
+   uv run gunicorn --workers 1 --threads 8 --worker-class gthread --timeout 180 --bind 127.0.0.1:8002 "interference_checker.server:create_app()"
+   ```
 2. In Onshape (**My Account → Developer → Create new OAuth application**):
    - Set **Redirect URL** to `https://<your-host>/oauth/callback`.
+   - Set **OAuth URL** to `https://<your-host>/oauth/login`.
    - Under **Extensions → Add Extension**:
      - **Location:** `Element Right Panel`
      - **Context:** `Assembly`
@@ -120,7 +124,7 @@ uv run interference-checker serve --port 8000
    ONSHAPE_OAUTH_CLIENT_SECRET="..."
    ONSHAPE_OAUTH_REDIRECT_URI="https://<your-host>/oauth/callback"
    ```
-4. Start the server (`uv run interference-checker serve --host 0.0.0.0 --port 8000`) and click your extension icon on the right rail of any Onshape Assembly!
+4. Start the server (or install `deploy/interference-checker.service` & `deploy/interference-checker.nginx`) and click your extension icon on the right rail of any Onshape Assembly!
 
 ---
 

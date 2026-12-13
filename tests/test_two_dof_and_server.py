@@ -1,4 +1,4 @@
-"""Tests for generalized 2-DOF mechanisms (double arm, double elevator, parallel) and FastAPI extension server."""
+"""Tests for generalized 2-DOF mechanisms (double arm, double elevator, parallel) and Flask extension server."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 import numpy as np
 import trimesh
-from fastapi.testclient import TestClient
 
 from interference_checker.collision import CollisionEngine, PartMesh, RobotModel
 from interference_checker.config import AppConfig, UnitsConfig
@@ -191,7 +190,7 @@ def test_parallel_independent_mechanisms_and_onshape_autodetect() -> None:
     assert grps == {"Chassis <1>": "static", "Elevator <1>": "elevator", "Intake <1>": "arm"}
 
 
-def test_fastapi_element_right_panel_end_to_end(tmp_path: Path) -> None:
+def test_flask_element_right_panel_end_to_end(tmp_path: Path) -> None:
     """Test /panel, /api/inspect, /api/sweep, /api/jobs/{id}, /viewer/{id}, and /api/set-pose."""
     asm, mvs = _sample_assembly_payload()
 
@@ -206,23 +205,23 @@ def test_fastapi_element_right_panel_end_to_end(tmp_path: Path) -> None:
 
     fake_client = _MockServerClient()
     app = create_app(cache_dir=str(tmp_path / "srv_cache"))
-    client = TestClient(app)
+    client = app.test_client()
 
     # Panel HTML + Onshape iframe CSP header
     r_panel = client.get("/panel")
     assert r_panel.status_code == 200
-    assert "frame-ancestors" in r_panel.headers["content-security-policy"]
-    assert "onshape.com" in r_panel.headers["content-security-policy"]
-    assert "2-DOF Interference Checker" in r_panel.text
+    assert "frame-ancestors" in r_panel.headers["Content-Security-Policy"]
+    assert "onshape.com" in r_panel.headers["Content-Security-Policy"]
+    assert "2-DOF Interference Checker" in r_panel.get_data(as_text=True)
 
     with patch("interference_checker.server._make_onshape_client", return_value=fake_client):
         # Inspect assembly via Onshape iframe query params
         r_insp = client.get(
             "/api/inspect",
-            params={"documentId": "a1b2c3", "workspaceId": "d4e5f6", "elementId": "112233"},
+            query_string={"documentId": "a1b2c3", "workspaceId": "d4e5f6", "elementId": "112233"},
         )
-        assert r_insp.status_code == 200, r_insp.text
-        insp_data = r_insp.json()
+        assert r_insp.status_code == 200, r_insp.get_data(as_text=True)
+        insp_data = r_insp.get_json()
         assert insp_data["topology"] == "serial"
         assert len(insp_data["movable_mates"]) == 2
         assert insp_data["selected_joint1"] == "m_slider"
@@ -246,15 +245,15 @@ def test_fastapi_element_right_panel_end_to_end(tmp_path: Path) -> None:
                 "fast": True,
             },
         )
-        assert r_sw.status_code == 200, r_sw.text
-        job_id = r_sw.json()["job_id"]
+        assert r_sw.status_code == 200, r_sw.get_data(as_text=True)
+        job_id = r_sw.get_json()["job_id"]
 
         # Poll until done
         final = None
         for _ in range(50):
             rj = client.get(f"/api/jobs/{job_id}")
             assert rj.status_code == 200
-            final = rj.json()
+            final = rj.get_json()
             if final["status"] in ("done", "error"):
                 break
             time.sleep(0.05)
@@ -265,7 +264,7 @@ def test_fastapi_element_right_panel_end_to_end(tmp_path: Path) -> None:
         # Pop-out full 3D WebGL viewer
         r_view = client.get(final["viewer_url"])
         assert r_view.status_code == 200
-        assert "createWebGLVisualizer" in r_view.text
+        assert "createWebGLVisualizer" in r_view.get_data(as_text=True)
 
         # Move live Onshape assembly to selected pose
         r_pose = client.post(
@@ -279,7 +278,7 @@ def test_fastapi_element_right_panel_end_to_end(tmp_path: Path) -> None:
                 "q2": 30.0,
             },
         )
-        assert r_pose.status_code == 200, r_pose.text
+        assert r_pose.status_code == 200, r_pose.get_data(as_text=True)
         assert len(fake_client.set_calls) == 1
         assert len(fake_client.set_calls[0]) == 2
 
@@ -333,14 +332,14 @@ def test_mate_limits_extraction_and_inspect_ranges(tmp_path: Path) -> None:
             return features_payload
 
     app = create_app(cache_dir=str(tmp_path / "lim_cache"))
-    client = TestClient(app)
+    client = app.test_client()
     with patch("interference_checker.server._make_onshape_client", return_value=_LimitsFakeClient(asm, mvs)):
         r = client.get(
             "/api/inspect",
-            params={"documentId": "a1b2c3", "workspaceId": "d4e5f6", "elementId": "112233"},
+            query_string={"documentId": "a1b2c3", "workspaceId": "d4e5f6", "elementId": "112233"},
         )
-        assert r.status_code == 200, r.text
-        mates = {m["id"]: m for m in r.json()["movable_mates"]}
+        assert r.status_code == 200, r.get_data(as_text=True)
+        mates = {m["id"]: m for m in r.get_json()["movable_mates"]}
         assert mates["m_slider"]["limit_min"] == -25.0
         assert mates["m_slider"]["limit_max"] == 0.0
         assert "-25..0 in" in mates["m_slider"]["label"]

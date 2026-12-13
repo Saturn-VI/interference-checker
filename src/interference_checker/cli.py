@@ -520,11 +520,12 @@ def demo_cmd(out_dir: str, x_steps: int, theta_steps: int, margin: float) -> Non
 
 @main.command("serve")
 @click.option("--host", default="127.0.0.1", show_default=True, help="Bind host (use 0.0.0.0 for Docker/tunnel).")
-@click.option("--port", default=8000, show_default=True, type=int, help="Bind port.")
+@click.option("--port", default=8002, show_default=True, type=int, help="Bind port.")
+@click.option("--threads", default=8, show_default=True, type=int, help="Gunicorn worker threads.")
 @click.option("--cache-dir", default=".onshape_cache", show_default=True, help="Persistent Onshape mesh cache directory.")
-def serve_cmd(host: str, port: int, cache_dir: str) -> None:
-    """Launch the Onshape Element Right Panel extension web server."""
-    import uvicorn
+@click.option("--dev", is_flag=True, help="Run Flask development server instead of Gunicorn.")
+def serve_cmd(host: str, port: int, threads: int, cache_dir: str, dev: bool) -> None:
+    """Launch the Onshape Element Right Panel extension web server (Flask + Gunicorn)."""
     from .server import create_app
 
     app = create_app(cache_dir=cache_dir)
@@ -533,7 +534,37 @@ def serve_cmd(host: str, port: int, cache_dir: str) -> None:
         fg="cyan",
         bold=True,
     )
-    uvicorn.run(app, host=host, port=port)
+    if dev:
+        app.run(host=host, port=port, threaded=True)
+        return
+
+    from gunicorn.app.base import BaseApplication
+
+    class _StandaloneGunicorn(BaseApplication):
+        def __init__(self, wsgi_app, options: dict) -> None:
+            self.wsgi_app = wsgi_app
+            self.options = options
+            super().__init__()
+
+        def load_config(self) -> None:
+            for k, v in self.options.items():
+                if k in self.cfg.settings and v is not None:
+                    self.cfg.set(k.lower(), v)
+
+        def load(self):
+            return self.wsgi_app
+
+    _StandaloneGunicorn(
+        app,
+        {
+            "bind": f"{host}:{port}",
+            "workers": 1,
+            "threads": threads,
+            "worker_class": "gthread",
+            "timeout": 180,
+            "accesslog": "-",
+        },
+    ).run()
 
 
 if __name__ == "__main__":

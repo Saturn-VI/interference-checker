@@ -1,9 +1,8 @@
-"""FastAPI backend + Onshape Element Right Panel extension UI with OAuth2 & generalized 2-DOF support."""
+"""Flask + Gunicorn backend + Onshape Element Right Panel extension UI with OAuth2 & generalized 2-DOF support."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 import json
@@ -15,9 +14,8 @@ import uuid
 
 import numpy as np
 import requests
-from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
-from pydantic import BaseModel, Field
+from flask import Flask, Response, jsonify, make_response, redirect, request
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from .collision import CollisionEngine
 from .config import (
@@ -46,6 +44,13 @@ from .outputs import (
 # ---------------------------------------------------------------------------
 # In-memory OAuth2 session & background sweep job stores
 # ---------------------------------------------------------------------------
+
+
+class _APIError(Exception):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
 
 
 @dataclass
@@ -92,8 +97,8 @@ def _has_api_keys() -> bool:
     return bool(os.environ.get("ONSHAPE_ACCESS_KEY") and os.environ.get("ONSHAPE_SECRET_KEY"))
 
 
-def _resolve_session_token(request: Request, x_session_token: str | None) -> str | None:
-    return x_session_token or request.cookies.get("ic_session")
+def _resolve_session_token() -> str | None:
+    return request.headers.get("X-Session-Token") or request.cookies.get("ic_session")
 
 
 def _refresh_if_needed(sess: OAuthSession) -> None:
@@ -120,21 +125,17 @@ def _refresh_if_needed(sess: OAuthSession) -> None:
         sess.expires_at = time.time() + float(tok.get("expires_in", 3600))
 
 
-def _make_onshape_client(
-    request: Request,
-    x_session_token: str | None,
-    base_url: str,
-) -> OnshapeClient:
-    token_id = _resolve_session_token(request, x_session_token)
+def _make_onshape_client(base_url: str) -> OnshapeClient:
+    token_id = _resolve_session_token()
     if token_id and token_id in _SESSIONS:
         sess = _SESSIONS[token_id]
         _refresh_if_needed(sess)
         return OnshapeClient(access_token=sess.access_token, base_url=base_url)
     if _has_api_keys():
         return OnshapeClient(base_url=base_url)
-    raise HTTPException(
-        status_code=401,
-        detail="Not authenticated with Onshape. Sign in via OAuth2 or configure ONSHAPE_ACCESS_KEY/ONSHAPE_SECRET_KEY.",
+    raise _APIError(
+        401,
+        "Not authenticated with Onshape. Sign in via OAuth2 or configure ONSHAPE_ACCESS_KEY/ONSHAPE_SECRET_KEY.",
     )
 
 
@@ -157,16 +158,16 @@ def _ref_from_params(
     if url:
         return parse_onshape_url(url, default_base_url=base)
     if not document_id or not element_id:
-        raise HTTPException(
-            status_code=400,
-            detail="Provide either `url` or `documentId`, `elementId`, and `workspaceId`/`wvmId`.",
+        raise _APIError(
+            400,
+            "Provide either `url` or `documentId`, `elementId`, and `workspaceId`/`wvmId`.",
         )
     resolved_wvm = (wvm or "w").lower()
     if resolved_wvm not in ("w", "v", "m"):
         resolved_wvm = "w"
     resolved_wvmid = wvm_id or workspace_id
     if not resolved_wvmid:
-        raise HTTPException(status_code=400, detail="Missing `workspaceId` or `wvmId`.")
+        raise _APIError(400, "Missing `workspaceId` or `wvmId`.")
     return OnshapeDocumentRef(
         base_url=base,
         did=document_id,
@@ -181,21 +182,24 @@ def _ref_to_url(ref: OnshapeDocumentRef) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Request Schemas
+# Request Parsing & Validation
 # ---------------------------------------------------------------------------
 
+_DEFAULT_IGNORE_PARTS = ["*Bearing*", "*Bolt*", "*Screw*", "*Washer*", "*Nut*", "*Rivet*"]
 
-class SweepRequest(BaseModel):
-    url: str | None = None
-    document_id: str | None = Field(default=None, alias="documentId")
-    wvm: str | None = None
-    wvm_id: str | None = Field(default=None, alias="wvmId")
-    workspace_id: str | None = Field(default=None, alias="workspaceId")
-    element_id: str | None = Field(default=None, alias="elementId")
-    server: str | None = None
 
+@dataclass
+class SweepRequest:
     joint1_mate: str
     joint2_mate: str
+    url: str | None = None
+    document_id: str | None = None
+    wvm: str | None = None
+    wvm_id: str | None = None
+    workspace_id: str | None = None
+    element_id: str | None = None
+    server: str | None = None
+
     joint1_kind: str = "auto"  # auto | prismatic | revolute
     joint2_kind: str = "auto"
     topology: str = "auto"  # auto | serial | parallel
@@ -204,10 +208,10 @@ class SweepRequest(BaseModel):
     q2_unit: str = "deg"
     q1_min: float = 0.0
     q1_max: float = 30.0
-    q1_steps: int = Field(default=61, ge=2, le=301)
+    q1_steps: int = 61
     q2_min: float = -180.0
     q2_max: float = 180.0
-    q2_steps: int = Field(default=121, ge=2, le=721)
+    q2_steps: int = 121
     invert_q1: bool = False
     invert_q2: bool = False
 
@@ -216,74 +220,161 @@ class SweepRequest(BaseModel):
     check_link2_vs_static: bool = True
     check_link2_vs_link1: bool = True
     check_link1_vs_static: bool = False
-    ignore_parts: list[str] = Field(
-        default_factory=lambda: ["*Bearing*", "*Bolt*", "*Screw*", "*Washer*", "*Nut*", "*Rivet*"]
-    )
+    ignore_parts: list[str] = field(default_factory=lambda: list(_DEFAULT_IGNORE_PARTS))
     ignore_always_colliding: bool = True
 
-    model_config = {"populate_by_name": True}
 
-
-class SetPoseRequest(BaseModel):
-    url: str | None = None
-    document_id: str | None = Field(default=None, alias="documentId")
-    wvm: str | None = None
-    wvm_id: str | None = Field(default=None, alias="wvmId")
-    workspace_id: str | None = Field(default=None, alias="workspaceId")
-    element_id: str | None = Field(default=None, alias="elementId")
-    server: str | None = None
+@dataclass
+class SetPoseRequest:
     job_id: str
     q1: float
     q2: float
+    url: str | None = None
+    document_id: str | None = None
+    wvm: str | None = None
+    wvm_id: str | None = None
+    workspace_id: str | None = None
+    element_id: str | None = None
+    server: str | None = None
 
-    model_config = {"populate_by_name": True}
+
+def _require_json_dict() -> dict[str, Any]:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise _APIError(400, "Expected JSON object body.")
+    return data
 
 
-# ---------------------------------------------------------------------------
-# FastAPI App Factory
-# ---------------------------------------------------------------------------
+def _parse_sweep_request(data: dict[str, Any]) -> SweepRequest:
+    j1 = data.get("joint1_mate")
+    j2 = data.get("joint2_mate")
+    if not isinstance(j1, str) or not j1 or not isinstance(j2, str) or not j2:
+        raise _APIError(422, "Missing required fields `joint1_mate` and `joint2_mate`.")
+    try:
+        q1_steps = int(data.get("q1_steps", 61))
+        q2_steps = int(data.get("q2_steps", 121))
+        q1_min = float(data.get("q1_min", 0.0))
+        q1_max = float(data.get("q1_max", 30.0))
+        q2_min = float(data.get("q2_min", -180.0))
+        q2_max = float(data.get("q2_max", 180.0))
+        clearance_margin = float(data.get("clearance_margin", 0.25))
+    except (TypeError, ValueError) as exc:
+        raise _APIError(422, f"Invalid numeric sweep parameter: {exc}") from exc
 
+    if not (2 <= q1_steps <= 301):
+        raise _APIError(422, "`q1_steps` must be between 2 and 301.")
+    if not (2 <= q2_steps <= 721):
+        raise _APIError(422, "`q2_steps` must be between 2 and 721.")
 
-def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
-    app = FastAPI(
-        title="Onshape 2-DOF Interference Checker Extension",
-        version="0.2.0",
+    raw_ignore = data.get("ignore_parts")
+    ignore_parts = (
+        [str(x) for x in raw_ignore]
+        if isinstance(raw_ignore, list)
+        else list(_DEFAULT_IGNORE_PARTS)
     )
 
-    @app.middleware("http")
-    async def _frame_headers(request: Request, call_next):
-        response = await call_next(request)
+    return SweepRequest(
+        url=data.get("url"),
+        document_id=data.get("document_id") or data.get("documentId"),
+        wvm=data.get("wvm"),
+        wvm_id=data.get("wvm_id") or data.get("wvmId"),
+        workspace_id=data.get("workspace_id") or data.get("workspaceId"),
+        element_id=data.get("element_id") or data.get("elementId"),
+        server=data.get("server"),
+        joint1_mate=j1,
+        joint2_mate=j2,
+        joint1_kind=str(data.get("joint1_kind", "auto")),
+        joint2_kind=str(data.get("joint2_kind", "auto")),
+        topology=str(data.get("topology", "auto")),
+        q1_unit=str(data.get("q1_unit", "in")),
+        q2_unit=str(data.get("q2_unit", "deg")),
+        q1_min=q1_min,
+        q1_max=q1_max,
+        q1_steps=q1_steps,
+        q2_min=q2_min,
+        q2_max=q2_max,
+        q2_steps=q2_steps,
+        invert_q1=bool(data.get("invert_q1", False)),
+        invert_q2=bool(data.get("invert_q2", False)),
+        fast=bool(data.get("fast", True)),
+        clearance_margin=clearance_margin,
+        check_link2_vs_static=bool(data.get("check_link2_vs_static", True)),
+        check_link2_vs_link1=bool(data.get("check_link2_vs_link1", True)),
+        check_link1_vs_static=bool(data.get("check_link1_vs_static", False)),
+        ignore_parts=ignore_parts,
+        ignore_always_colliding=bool(data.get("ignore_always_colliding", True)),
+    )
+
+
+def _parse_set_pose_request(data: dict[str, Any]) -> SetPoseRequest:
+    job_id = data.get("job_id")
+    if not isinstance(job_id, str) or not job_id:
+        raise _APIError(422, "Missing required field `job_id`.")
+    try:
+        q1 = float(data["q1"])
+        q2 = float(data["q2"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise _APIError(422, f"Missing or invalid `q1`/`q2`: {exc}") from exc
+
+    return SetPoseRequest(
+        url=data.get("url"),
+        document_id=data.get("document_id") or data.get("documentId"),
+        wvm=data.get("wvm"),
+        wvm_id=data.get("wvm_id") or data.get("wvmId"),
+        workspace_id=data.get("workspace_id") or data.get("workspaceId"),
+        element_id=data.get("element_id") or data.get("elementId"),
+        server=data.get("server"),
+        job_id=job_id,
+        q1=q1,
+        q2=q2,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Flask App Factory
+# ---------------------------------------------------------------------------
+
+
+def create_app(*, cache_dir: str | None = None) -> Flask:
+    resolved_cache_dir = cache_dir or os.environ.get("INTERFERENCE_CHECKER_CACHE_DIR", ".onshape_cache")
+    app = Flask(__name__)
+    # Respect X-Forwarded-For, X-Forwarded-Proto, X-Forwarded-Host from Nginx / Cloudflare.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # type: ignore[method-assign]
+
+    @app.errorhandler(_APIError)
+    def _handle_api_error(exc: _APIError):
+        return jsonify({"detail": exc.detail}), exc.status_code
+
+    @app.after_request
+    def _frame_headers(response: Response) -> Response:
         # Allow Onshape to embed /panel inside its Element Right Panel iframe.
         response.headers["Content-Security-Policy"] = (
             "frame-ancestors 'self' https://*.onshape.com https://cad.onshape.com"
         )
         return response
 
-    @app.get("/", response_class=RedirectResponse)
-    def root_redirect(request: Request) -> RedirectResponse:
-        qs = f"?{request.url.query}" if request.url.query else ""
-        return RedirectResponse(url=f"/panel{qs}")
+    @app.get("/")
+    def root_redirect():
+        qs = request.query_string.decode("utf-8", errors="replace")
+        return redirect(f"/panel?{qs}" if qs else "/panel")
 
     @app.get("/api/health")
-    def health() -> dict[str, Any]:
-        return {"ok": True}
+    def health():
+        return jsonify({"ok": True})
 
     @app.get("/api/auth/status")
-    def auth_status(
-        request: Request,
-        x_session_token: str | None = Header(default=None),
-    ) -> dict[str, Any]:
+    def auth_status():
         oc = _oauth_config()
         oauth_enabled = bool(oc["client_id"] and oc["client_secret"] and oc["redirect_uri"])
-        tok = _resolve_session_token(request, x_session_token)
+        tok = _resolve_session_token()
         if tok and tok in _SESSIONS:
-            return {"authenticated": True, "mode": "oauth", "oauth_enabled": oauth_enabled}
+            return jsonify({"authenticated": True, "mode": "oauth", "oauth_enabled": oauth_enabled})
         if _has_api_keys():
-            return {"authenticated": True, "mode": "api_key", "oauth_enabled": oauth_enabled}
-        return {"authenticated": False, "mode": "none", "oauth_enabled": oauth_enabled}
+            return jsonify({"authenticated": True, "mode": "api_key", "oauth_enabled": oauth_enabled})
+        return jsonify({"authenticated": False, "mode": "none", "oauth_enabled": oauth_enabled})
 
     @app.get("/oauth/login")
-    def oauth_login() -> RedirectResponse:
+    def oauth_login():
         oc = _oauth_config()
         missing = [
             env_name
@@ -295,9 +386,9 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
             if not oc[k]
         ]
         if missing:
-            raise HTTPException(
-                status_code=500,
-                detail=f"OAuth2 is misconfigured. Missing env var(s): {', '.join(missing)}.",
+            raise _APIError(
+                500,
+                f"OAuth2 is misconfigured. Missing env var(s): {', '.join(missing)}.",
             )
         state = secrets.token_urlsafe(24)
         _OAUTH_STATES[state] = time.time() + 600
@@ -309,31 +400,31 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
                 "state": state,
             }
         )
-        return RedirectResponse(url=f"{oc['oauth_host']}/oauth/authorize?{params}")
+        return redirect(f"{oc['oauth_host']}/oauth/authorize?{params}")
 
-    @app.get("/oauth/callback", response_class=HTMLResponse)
-    def oauth_callback(
-        code: str | None = Query(default=None),
-        state: str | None = Query(default=None),
-        error: str | None = Query(default=None),
-        error_description: str | None = Query(default=None),
-    ) -> HTMLResponse:
+    @app.get("/oauth/callback")
+    def oauth_callback():
+        code = request.args.get("code")
+        state = request.args.get("state")
+        error = request.args.get("error")
+        error_description = request.args.get("error_description")
+
         if error:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Onshape OAuth error: {error} ({error_description or ''})",
+            raise _APIError(
+                400,
+                f"Onshape OAuth error: {error} ({error_description or ''})",
             )
         if not code:
-            raise HTTPException(status_code=400, detail="Missing OAuth authorization code.")
+            raise _APIError(400, "Missing OAuth authorization code.")
         if state is not None:
             exp = _OAUTH_STATES.pop(state, None)
             if exp is None or time.time() > exp:
-                raise HTTPException(status_code=400, detail="Invalid or expired OAuth2 state.")
+                raise _APIError(400, "Invalid or expired OAuth2 state.")
         oc = _oauth_config()
         if not (oc["client_id"] and oc["client_secret"] and oc["redirect_uri"]):
-            raise HTTPException(
-                status_code=500,
-                detail="Missing ONSHAPE_OAUTH_CLIENT_ID, ONSHAPE_OAUTH_CLIENT_SECRET, or ONSHAPE_OAUTH_REDIRECT_URI.",
+            raise _APIError(
+                500,
+                "Missing ONSHAPE_OAUTH_CLIENT_ID, ONSHAPE_OAUTH_CLIENT_SECRET, or ONSHAPE_OAUTH_REDIRECT_URI.",
             )
         resp = requests.post(
             f"{oc['oauth_host']}/oauth/token",
@@ -347,9 +438,9 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
             timeout=30,
         )
         if resp.status_code != 200:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Onshape OAuth token exchange failed (HTTP {resp.status_code}): {resp.text[:300]}",
+            raise _APIError(
+                502,
+                f"Onshape OAuth token exchange failed (HTTP {resp.status_code}): {resp.text[:300]}",
             )
         tok = resp.json()
         sid = secrets.token_urlsafe(32)
@@ -372,51 +463,40 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
             window.location.href = "/panel";
           }}
         </script></body></html>"""
-        response = HTMLResponse(content=html)
+        response = make_response(html)
+        response.mimetype = "text/html"
         response.set_cookie(
             "ic_session",
             sid,
             httponly=True,
             secure=True,
-            samesite="none",
+            samesite="None",
             max_age=86400 * 7,
         )
         return response
 
     @app.get("/api/inspect")
-    def api_inspect(
-        request: Request,
-        url: str | None = None,
-        documentId: str | None = None,
-        wvm: str | None = None,
-        wvmId: str | None = None,
-        workspaceId: str | None = None,
-        elementId: str | None = None,
-        server: str | None = None,
-        joint1Mate: str = "",
-        joint2Mate: str = "",
-        x_session_token: str | None = Header(default=None),
-    ) -> dict[str, Any]:
+    def api_inspect():
         ref = _ref_from_params(
-            url=url,
-            document_id=documentId,
-            wvm=wvm,
-            wvm_id=wvmId,
-            workspace_id=workspaceId,
-            element_id=elementId,
-            server=server,
+            url=request.args.get("url"),
+            document_id=request.args.get("documentId"),
+            wvm=request.args.get("wvm"),
+            wvm_id=request.args.get("wvmId"),
+            workspace_id=request.args.get("workspaceId"),
+            element_id=request.args.get("elementId"),
+            server=request.args.get("server"),
         )
-        client = _make_onshape_client(request, x_session_token, ref.base_url)
+        client = _make_onshape_client(ref.base_url)
 
         cfg = AppConfig(source="onshape")
         cfg.onshape.url = _ref_to_url(ref)
-        cfg.onshape.elevator_mate = joint1Mate
-        cfg.onshape.arm_mate = joint2Mate
+        cfg.onshape.elevator_mate = request.args.get("joint1Mate", "")
+        cfg.onshape.arm_mate = request.args.get("joint2Mate", "")
 
         try:
             insp = inspect_onshape_assembly(cfg, client=client, fetch_mate_limits=True)
         except (OnshapeAPIError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _APIError(400, str(exc)) from exc
 
         movable_mates = []
         for m in insp.mates:
@@ -472,28 +552,29 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
             )
 
         # Sort root and shallow-scope mates first so robot joints appear at the top of dropdowns
-        movable_mates.sort(key=lambda item: (0 if item["scope"] == "<ROOT>" else item["scope"].count("/") + 1, item["name"].lower()))
+        movable_mates.sort(
+            key=lambda item: (0 if item["scope"] == "<ROOT>" else item["scope"].count("/") + 1, item["name"].lower())
+        )
 
         counts = {"static": 0, "elevator": 0, "arm": 0}
         for occ in insp.occurrences:
             counts[occ.group] += 1
 
-        return {
-            "ref": {"did": ref.did, "wvm": ref.wvm, "wvmid": ref.wvmid, "eid": ref.eid},
-            "movable_mates": movable_mates,
-            "selected_joint1": insp.elevator_mate.mate_id if insp.elevator_mate else None,
-            "selected_joint2": insp.arm_mate.mate_id if insp.arm_mate else None,
-            "topology": insp.topology,
-            "group_counts": counts,
-            "warnings": insp.warnings,
-        }
+        return jsonify(
+            {
+                "ref": {"did": ref.did, "wvm": ref.wvm, "wvmid": ref.wvmid, "eid": ref.eid},
+                "movable_mates": movable_mates,
+                "selected_joint1": insp.elevator_mate.mate_id if insp.elevator_mate else None,
+                "selected_joint2": insp.arm_mate.mate_id if insp.arm_mate else None,
+                "topology": insp.topology,
+                "group_counts": counts,
+                "warnings": insp.warnings,
+            }
+        )
 
     @app.post("/api/sweep")
-    def api_start_sweep(
-        body: SweepRequest,
-        request: Request,
-        x_session_token: str | None = Header(default=None),
-    ) -> dict[str, Any]:
+    def api_start_sweep():
+        body = _parse_sweep_request(_require_json_dict())
         ref = _ref_from_params(
             url=body.url,
             document_id=body.document_id,
@@ -503,7 +584,7 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
             element_id=body.element_id,
             server=body.server,
         )
-        client = _make_onshape_client(request, x_session_token, ref.base_url)
+        client = _make_onshape_client(ref.base_url)
 
         job_id = uuid.uuid4().hex[:12]
         job = SweepJob(job_id=job_id, status="loading", stage="Inspecting assembly & fetching meshes...")
@@ -521,7 +602,7 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
                 cfg.onshape.url = _ref_to_url(ref)
                 cfg.onshape.elevator_mate = body.joint1_mate
                 cfg.onshape.arm_mate = body.joint2_mate
-                cfg.onshape.cache_dir = cache_dir
+                cfg.onshape.cache_dir = resolved_cache_dir
                 cfg.onshape.batch_partstudio_export = True
                 cfg.kinematics.joint1_kind = body.joint1_kind  # type: ignore[assignment]
                 cfg.kinematics.joint2_kind = body.joint2_kind  # type: ignore[assignment]
@@ -582,12 +663,14 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
                     job.stage = f"Sweeping poses ({done}/{total})..."
 
                 margin_m = length_to_meters(cfg.collision.clearance_margin, cfg.units.clearance)
+                # Use workers=1 inside the multithreaded Gunicorn server to avoid fork()-in-threads deadlocks.
                 result = engine.sweep(
                     q1_vals,
                     q2_vals,
                     compute_clearance=cfg.collision.compute_clearance,
                     clearance_margin_m=margin_m,
                     ignore_always_colliding_pairs=cfg.collision.ignore_always_colliding_pairs,
+                    workers=1,
                     progress_callback=_sw_prog,
                 )
 
@@ -653,15 +736,15 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
                 job.stage = "Failed"
 
         threading.Thread(target=_worker, daemon=True).start()
-        return {"job_id": job_id, "status": job.status}
+        return jsonify({"job_id": job_id, "status": job.status})
 
-    @app.get("/api/jobs/{job_id}", response_model=None)
-    def api_job_status(job_id: str) -> Response | dict[str, Any]:
+    @app.get("/api/jobs/<job_id>")
+    def api_job_status(job_id: str):
         job = _JOBS.get(job_id)
         if job is None:
-            raise HTTPException(status_code=404, detail="Sweep job not found")
+            raise _APIError(404, "Sweep job not found")
         if job.status == "done" and job.done_response_bytes is not None:
-            return Response(content=job.done_response_bytes, media_type="application/json")
+            return Response(job.done_response_bytes, mimetype="application/json")
         resp: dict[str, Any] = {
             "job_id": job.job_id,
             "status": job.status,
@@ -677,24 +760,21 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
                 and job.mate_meta["joint1"]["feature_id"]
                 and job.mate_meta["joint2"]["feature_id"]
             )
-        return resp
+        return jsonify(resp)
 
-    @app.get("/viewer/{job_id}", response_class=HTMLResponse)
-    def full_viewer(job_id: str) -> HTMLResponse:
+    @app.get("/viewer/<job_id>")
+    def full_viewer(job_id: str):
         job = _JOBS.get(job_id)
         if job is None or job.viewer_html is None:
-            raise HTTPException(status_code=404, detail="Completed sweep viewer not found")
-        return HTMLResponse(content=job.viewer_html)
+            raise _APIError(404, "Completed sweep viewer not found")
+        return Response(job.viewer_html, mimetype="text/html")
 
     @app.post("/api/set-pose")
-    def api_set_pose(
-        body: SetPoseRequest,
-        request: Request,
-        x_session_token: str | None = Header(default=None),
-    ) -> dict[str, Any]:
+    def api_set_pose():
+        body = _parse_set_pose_request(_require_json_dict())
         job = _JOBS.get(body.job_id)
         if job is None or not job.mate_meta:
-            raise HTTPException(status_code=404, detail="Sweep job metadata not found")
+            raise _APIError(404, "Sweep job metadata not found")
         ref = _ref_from_params(
             url=body.url,
             document_id=body.document_id,
@@ -704,7 +784,7 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
             element_id=body.element_id,
             server=body.server,
         )
-        client = _make_onshape_client(request, x_session_token, ref.base_url)
+        client = _make_onshape_client(ref.base_url)
 
         # Fetch current matevalues so we preserve exact jsonType and fields expected by Onshape POST /matevalues
         current_mvs = client.get_mate_values(ref)
@@ -737,17 +817,17 @@ def create_app(*, cache_dir: str = ".onshape_cache") -> FastAPI:
             updates.append(entry)
 
         if not updates:
-            raise HTTPException(status_code=400, detail="No mate IDs available to update.")
+            raise _APIError(400, "No mate IDs available to update.")
 
         try:
             client.set_mate_values(ref, updates)
         except OnshapeAPIError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"ok": True, "updated": len(updates)}
+            raise _APIError(400, str(exc)) from exc
+        return jsonify({"ok": True, "updated": len(updates)})
 
-    @app.get("/panel", response_class=HTMLResponse)
-    def panel_page() -> HTMLResponse:
-        return HTMLResponse(content=_PANEL_HTML)
+    @app.get("/panel")
+    def panel_page():
+        return Response(_PANEL_HTML, mimetype="text/html")
 
     return app
 
