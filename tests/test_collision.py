@@ -163,3 +163,32 @@ def test_shared_base_mesh_and_parallel_1d_and_full_ignore() -> None:
     assert res_ign_all.clearance_grid_m is not None
     assert np.all(np.isnan(res_ign_all.clearance_grid_m))
 
+
+def test_fast_margin_matches_exact_clearance_margin() -> None:
+    """Fast binary + clearance offset must match exact clearance margin_violation_grid identically."""
+    model = build_demo_robot()
+    engine = CollisionEngine(
+        model,
+        check_arm_vs_static=True,
+        check_arm_vs_elevator=True,
+        check_elevator_vs_static=True,
+    )
+    xs = np.linspace(0.0, 0.85, 11)
+    thetas = np.linspace(math.radians(-60.0), math.radians(180.0), 17)
+    margin_m = 0.0127  # 0.5 in
+
+    res_exact = engine.sweep(xs, thetas, compute_clearance=True, clearance_margin_m=margin_m, workers=1)
+    res_fast_m = engine.sweep(
+        xs,
+        thetas,
+        compute_clearance=False,
+        clearance_margin_m=margin_m,
+        check_margin_when_fast=True,
+        workers=1,
+    )
+    assert res_fast_m.clearance_grid_m is None
+    assert res_fast_m.margin_violating_poses > 0
+    assert np.array_equal(res_fast_m.collision_grid, res_exact.collision_grid)
+    assert np.array_equal(res_fast_m.margin_violation_grid, res_exact.margin_violation_grid)
+
+

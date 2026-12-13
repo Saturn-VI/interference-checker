@@ -580,19 +580,41 @@ def write_png(
             legend_handles.append(Patch(facecolor="#dc2626", label="Collision"))
     else:
         binary = result.collision_grid.astype(int)
-        ax.pcolormesh(
-            th_edges,
-            x_edges,
-            binary,
-            cmap=ListedColormap(["#10b981", "#dc2626"]),
-            vmin=0,
-            vmax=1,
-            shading="flat",
-        )
-        legend_handles = [
-            Patch(facecolor="#10b981", label="Safe"),
-            Patch(facecolor="#dc2626", label="Collision"),
-        ]
+        if np.any(result.margin_violation_grid):
+            grid_cls = np.where(
+                result.collision_grid, 2, np.where(result.margin_violation_grid, 1, 0)
+            )
+            ax.pcolormesh(
+                th_edges,
+                x_edges,
+                grid_cls,
+                cmap=ListedColormap(["#2da44e", "#d4a72c", "#cf222e"]),
+                vmin=0,
+                vmax=2,
+                shading="flat",
+            )
+            legend_handles = [
+                Patch(facecolor="#2da44e", label="Safe"),
+                Patch(
+                    facecolor="#d4a72c",
+                    label=f"Within margin (< {margin:.3g} {units.clearance})",
+                ),
+                Patch(facecolor="#cf222e", label="Collision"),
+            ]
+        else:
+            ax.pcolormesh(
+                th_edges,
+                x_edges,
+                binary,
+                cmap=ListedColormap(["#2da44e", "#cf222e"]),
+                vmin=0,
+                vmax=1,
+                shading="flat",
+            )
+            legend_handles = [
+                Patch(facecolor="#2da44e", label="Safe"),
+                Patch(facecolor="#cf222e", label="Collision"),
+            ]
 
     if (
         np.any(result.collision_grid)
@@ -634,52 +656,86 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Elevator–Arm (x, θ) Collision Map & 3D Visualizer</title>
+<title>Interference Checker — Configuration Space &amp; 3D Viewer</title>
 <style>
   :root {
-    --bg: #0f172a;
-    --panel: #1e293b;
-    --border: #334155;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --accent: #38bdf8;
-    --danger: #ef4444;
-    --warn: #f59e0b;
-    --ok: #10b981;
+    --os-page: #eef0f3;
+    --os-bg: #ffffff;
+    --os-surface: #f7f8fa;
+    --os-hover: #f0f2f5;
+    --os-border: #d9dee3;
+    --os-border-strong: #c4cbd2;
+    --os-divider: #e6e9ed;
+    --os-text: #1f2328;
+    --os-text-secondary: #57606a;
+    --os-text-muted: #6e7781;
+    --os-blue: #1659b5;
+    --os-blue-hover: #114894;
+    --os-blue-tint: #ebf3fc;
+    --os-ok: #1a7f37;
+    --os-ok-bg: #edf7f0;
+    --os-warn: #9a6700;
+    --os-warn-bg: #fdf6e3;
+    --os-danger: #c62828;
+    --os-danger-bg: #fdf2f2;
+    --os-danger-border: #f1c4c4;
+    --radius: 3px;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    background: var(--bg);
-    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: 12px;
+    line-height: 1.45;
+    background: var(--os-page);
+    color: var(--os-text);
+    -webkit-font-smoothing: antialiased;
   }
   header {
-    padding: 12px 20px;
-    border-bottom: 1px solid var(--border);
+    padding: 0 20px;
+    min-height: 44px;
+    background: var(--os-bg);
+    border-bottom: 1px solid var(--os-border);
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
   }
-  header h1 { margin: 0; font-size: 18px; font-weight: 600; }
-  .stats { display: flex; gap: 16px; font-size: 13px; color: var(--muted); flex-wrap: wrap; }
-  .stats strong { color: var(--text); }
+  .hdr-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--os-text);
+    letter-spacing: -0.01em;
+  }
+  .hdr-title svg { color: var(--os-blue); flex-shrink: 0; }
+  .stats {
+    display: flex;
+    gap: 16px;
+    font-size: 12px;
+    color: var(--os-text-secondary);
+    font-variant-numeric: tabular-nums;
+    flex-wrap: wrap;
+  }
+  .stats strong { color: var(--os-text); font-weight: 600; }
   .main-grid {
     display: grid;
     grid-template-columns: minmax(460px, 1.15fr) minmax(380px, 0.85fr);
-    gap: 16px;
-    padding: 16px 20px;
-    max-width: 1750px;
+    gap: 12px;
+    padding: 12px 16px;
+    max-width: 1760px;
     margin: 0 auto;
   }
   .bottom-grid {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: 16px;
-    padding: 0 20px 20px;
-    max-width: 1750px;
+    gap: 12px;
+    padding: 0 16px 16px;
+    max-width: 1760px;
     margin: 0 auto;
   }
   @media (max-width: 1100px) {
@@ -687,10 +743,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     .bottom-grid { grid-template-columns: 1fr; }
   }
   .card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 14px;
+    background: var(--os-bg);
+    border: 1px solid var(--os-border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
     display: flex;
     flex-direction: column;
   }
@@ -701,142 +757,207 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   #mapCanvas {
     width: 100%;
-    height: auto;
+    height: 480px;
     display: block;
-    border-radius: 6px;
+    border: 1px solid var(--os-border);
+    border-radius: var(--radius);
     cursor: crosshair;
+    background: #ffffff;
+    image-rendering: pixelated;
   }
   #glCanvas {
     width: 100%;
-    height: 440px;
+    height: 410px;
     display: block;
-    border-radius: 6px;
-    background: radial-gradient(circle at 50% 35%, #1e293b 0%, #0b1120 100%);
+    border: 1px solid var(--os-border);
+    border-radius: var(--radius);
+    background: linear-gradient(180deg, #f3f5f8 0%, #e4e8ee 100%);
     cursor: grab;
   }
   #glCanvas:active { cursor: grabbing; }
   .controls {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
+    gap: 6px;
     align-items: center;
     margin-bottom: 10px;
     font-size: 12px;
   }
-  .controls label { display: flex; align-items: center; gap: 6px; color: var(--muted); }
-  button {
-    background: #334155;
-    color: var(--text);
-    border: 1px solid #475569;
-    border-radius: 6px;
-    padding: 5px 10px;
-    font-size: 12px;
-    cursor: pointer;
+  .controls label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--os-text-secondary);
+    font-variant-numeric: tabular-nums;
   }
-  button:hover { background: #475569; }
-  button.active { background: #0284c7; border-color: #38bdf8; }
+  .controls input[type="range"] {
+    accent-color: var(--os-blue);
+  }
+  button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 27px;
+    padding: 0 10px;
+    background: var(--os-bg);
+    color: var(--os-text);
+    border: 1px solid var(--os-border-strong);
+    border-radius: var(--radius);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.1s, border-color 0.1s;
+  }
+  button:hover:not(:disabled) { background: var(--os-hover); border-color: #aeb7c2; }
+  button.active {
+    background: var(--os-blue-tint);
+    border-color: var(--os-blue);
+    color: var(--os-blue);
+  }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
   h2 {
     margin: 0 0 10px;
-    font-size: 13px;
-    color: var(--accent);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--os-text-secondary);
     text-transform: uppercase;
     letter-spacing: 0.04em;
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
   }
   .badge {
     display: inline-block;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 2px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
   }
-  .badge.safe { background: rgba(16,185,129,0.2); color: #34d399; }
-  .badge.margin { background: rgba(245,158,11,0.2); color: #fbbf24; }
-  .badge.col { background: rgba(239,68,68,0.2); color: #f87171; }
-  .kv { display: grid; grid-template-columns: 115px 1fr; row-gap: 5px; font-size: 13px; margin-bottom: 8px; }
-  .kv .k { color: var(--muted); }
+  .badge.safe { background: var(--os-ok-bg); color: var(--os-ok); border: 1px solid #b7dfc2; }
+  .badge.margin { background: var(--os-warn-bg); color: var(--os-warn); border: 1px solid #ead18d; }
+  .badge.col { background: var(--os-danger-bg); color: var(--os-danger); border: 1px solid var(--os-danger-border); }
+  .kv {
+    display: grid;
+    grid-template-columns: 125px 1fr;
+    row-gap: 4px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 8px;
+  }
+  .kv .k { color: var(--os-text-secondary); }
   .pair-list, .wp-list {
     max-height: 220px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 4px;
     margin-top: 6px;
   }
   .pair-item, .wp-item {
-    font-size: 12px;
-    padding: 6px 8px;
-    border-radius: 6px;
-    background: #0f172a;
-    border: 1px solid var(--border);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    padding: 5px 8px;
+    border-radius: var(--radius);
+    background: var(--os-surface);
+    border: 1px solid var(--os-divider);
     display: flex;
     justify-content: space-between;
     gap: 8px;
   }
-  .pair-item { cursor: pointer; }
-  .pair-item:hover { border-color: var(--accent); }
-  .pair-item.selected { border-color: #f87171; background: rgba(239,68,68,0.15); }
-  .hint { font-size: 12px; color: var(--muted); line-height: 1.45; }
-  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); margin-top: 8px; flex-wrap: wrap; }
-  .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 5px; }
+  .pair-item, .wp-item { cursor: pointer; }
+  .pair-item:hover, .wp-item:hover { border-color: var(--os-blue); background: var(--os-blue-tint); }
+  .pair-item.selected { border-color: var(--os-danger); background: var(--os-danger-bg); color: var(--os-danger); }
+  .hint { font-size: 11.5px; color: var(--os-text-muted); line-height: 1.45; }
+  .legend {
+    display: flex;
+    gap: 14px;
+    font-size: 11.5px;
+    color: var(--os-text-secondary);
+    margin-top: 8px;
+    flex-wrap: wrap;
+  }
+  .swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    vertical-align: -1px;
+    margin-right: 5px;
+  }
   .sliders {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 10px;
+    gap: 8px;
     margin-top: 10px;
     font-size: 12px;
   }
   .slider-box {
-    background: #0f172a;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 8px 10px;
+    background: var(--os-surface);
+    border: 1px solid var(--os-divider);
+    border-radius: var(--radius);
+    padding: 7px 10px;
   }
-  .slider-box input[type=range] { width: 100%; margin-top: 4px; }
-  .slider-hdr { display: flex; justify-content: space-between; color: var(--muted); }
-  .slider-hdr strong { color: var(--text); }
+  .slider-box input[type=range] {
+    width: 100%;
+    margin-top: 5px;
+    accent-color: var(--os-blue);
+  }
+  .slider-hdr {
+    display: flex;
+    justify-content: space-between;
+    color: var(--os-text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .slider-hdr strong { color: var(--os-text); font-weight: 600; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Elevator–Arm (x, θ) Collision Map &amp; 3D Visualizer</h1>
+  <h1 class="hdr-title">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="1.5" y="1.5" width="13" height="13" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
+      <path d="M5 11.5L11.5 5M5 5h6.5v6.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span>Interference Checker — Configuration Space &amp; 3D Viewer</span>
+  </h1>
   <div class="stats" id="headerStats"></div>
 </header>
 
 <div class="main-grid">
   <div class="card">
     <h2>
-      <span>2D Configuration Space (x, θ)</span>
+      <span>2D Configuration Space</span>
       <span id="pathBadge"></span>
     </h2>
     <div class="controls">
       <label id="marginControl">
-        Safety Margin (<span id="clrUnitLabel"></span>):
+        Clearance offset (<span id="clrUnitLabel"></span>):
         <input type="range" id="marginSlider" min="0" max="1" step="0.01" value="0" />
         <strong id="marginValue">0</strong>
       </label>
-      <button id="pathModeBtn">Path Planner: Off</button>
-      <button id="playPathBtn" disabled>▶ Play Path</button>
-      <button id="clearPathBtn">Clear Path</button>
-      <button id="clearFilterBtn" style="display:none">Show All Pairs</button>
+      <button id="pathModeBtn">Path planner: Off</button>
+      <button id="playPathBtn" disabled>Play path</button>
+      <button id="clearPathBtn">Clear path</button>
+      <button id="clearFilterBtn" style="display:none">Show all pairs</button>
     </div>
     <div class="canvas-wrap">
       <canvas id="mapCanvas" width="960" height="580"></canvas>
     </div>
     <div class="legend">
-      <span><i class="swatch" style="background:#dc2626"></i>Collision</span>
-      <span><i class="swatch" style="background:#f59e0b"></i>Within Margin</span>
-      <span><i class="swatch" style="background:#10b981"></i>Safe</span>
-      <span><i class="swatch" style="background:#38bdf8"></i>Minimal Straight-Line Path</span>
+      <span><i class="swatch" style="background:#cf222e"></i>Collision</span>
+      <span><i class="swatch" style="background:#d4a72c"></i>Within margin</span>
+      <span><i class="swatch" style="background:#2da44e"></i>Safe</span>
+      <span><i class="swatch" style="background:#1659b5"></i>Minimal straight-line path</span>
     </div>
   </div>
 
   <div class="card" id="vizCard">
     <h2>
-      <span>3D Robot Visualizer</span>
+      <span>3D Assembly Preview</span>
       <span id="vizPoseBadge"></span>
     </h2>
     <div class="controls">
@@ -858,10 +979,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="legend" style="margin-top:8px;">
-      <span><i class="swatch" style="background:#94a3b8"></i>Base / Static</span>
-      <span><i class="swatch" style="background:#3b82f6"></i>Link 1</span>
-      <span><i class="swatch" style="background:#10b981"></i>Link 2</span>
-      <span><i class="swatch" style="background:#ef4444"></i>Colliding Part</span>
+      <span><i class="swatch" style="background:#8e99a8"></i>Base / Static</span>
+      <span><i class="swatch" style="background:#1e6bd6"></i>Link 1</span>
+      <span><i class="swatch" style="background:#1f9d55"></i>Link 2</span>
+      <span><i class="swatch" style="background:#d92d20"></i>Colliding part</span>
     </div>
   </div>
 </div>
@@ -869,7 +990,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 <div class="bottom-grid">
   <div class="card">
     <h2>Inspected Pose</h2>
-    <div id="poseInfo" class="hint">Hover or click any cell on the map (or drag the 3D sliders) to inspect (x, θ), clearance, and colliding parts.</div>
+    <div id="poseInfo" class="hint">Hover or click any cell on the map (or drag the 3D sliders) to inspect coordinates, clearance, and colliding parts.</div>
   </div>
 
   <div class="card">
@@ -877,7 +998,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <span>Minimal Straight-Line Path</span>
       <button id="copyWpBtn" style="display:none;text-transform:none;letter-spacing:0;">Copy JSON</button>
     </h2>
-    <div id="pathInfo" class="hint">Toggle <strong>Path Planner</strong> and click a Start and Goal (x, θ) pose on the map. The planner finds a collision-free trajectory simplified to the minimal number of straight-line segments.</div>
+    <div id="pathInfo" class="hint">Enable <strong>Path planner</strong> and click a Start and Goal pose on the map to compute a collision-free trajectory with the fewest straight-line segments.</div>
     <div class="wp-list" id="wpList"></div>
   </div>
 
@@ -897,6 +1018,7 @@ const thetas = DATA.theta_values;
 const nx = xs.length;
 const nt = thetas.length;
 const hasClearance = DATA.clearance_grid !== null;
+const hasMarginGrid = DATA.margin_violation_grid && DATA.summary && DATA.summary.margin_violating_poses > 0;
 const AX = DATA.axes || {
   q1_label: "Elevator Height x",
   q2_label: "Arm Angle θ",
@@ -910,9 +1032,27 @@ document.getElementById("q2SliderLabel").textContent = AX.q2_label;
 const canvas = document.getElementById("mapCanvas");
 const ctx = canvas.getContext("2d");
 
-const PAD = { left: 68, right: 24, top: 20, bottom: 50 };
-const plotW = canvas.width - PAD.left - PAD.right;
-const plotH = canvas.height - PAD.top - PAD.bottom;
+const PAD = { left: 66, right: 20, top: 16, bottom: 44 };
+let mapCssW = 760, mapCssH = 480, mapDpr = 1;
+let plotW = mapCssW - PAD.left - PAD.right;
+let plotH = mapCssH - PAD.top - PAD.bottom;
+
+function syncMapCanvasResolution() {
+  const cw = Math.max(320, Math.round(canvas.clientWidth || 760));
+  const ch = Math.max(260, Math.round(canvas.clientHeight || 480));
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const bw = Math.round(cw * dpr);
+  const bh = Math.round(ch * dpr);
+  if (canvas.width !== bw || canvas.height !== bh) {
+    canvas.width = bw;
+    canvas.height = bh;
+  }
+  mapCssW = cw;
+  mapCssH = ch;
+  mapDpr = dpr;
+  plotW = Math.max(10, mapCssW - PAD.left - PAD.right);
+  plotH = Math.max(10, mapCssH - PAD.top - PAD.bottom);
+}
 
 let liveMargin = DATA.summary.clearance_margin || 0;
 let filterPairId = null;
@@ -942,16 +1082,16 @@ function _packRGBA(r, g, b) {
     ? ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0
     : ((r << 24) | (g << 16) | (b << 8) | 255) >>> 0;
 }
-const _COL_RGBA = _packRGBA(220, 38, 38);
-const _MARG_RGBA = _packRGBA(245, 158, 11);
-const _SAFE_RGBA = _packRGBA(16, 185, 129);
+const _COL_RGBA = _packRGBA(207, 34, 46);
+const _MARG_RGBA = _packRGBA(212, 167, 44);
+const _SAFE_RGBA = _packRGBA(45, 164, 78);
 const _CLR_LUT = new Uint32Array(256);
 for (let i = 0; i < 256; i++) {
   const t = i / 255;
   _CLR_LUT[i] = _packRGBA(
-    Math.round(16 + t * 118),
-    Math.round(115 + t * 124),
-    Math.round(135 - t * 45)
+    Math.round(35 + t * 88),
+    Math.round(132 + t * 82),
+    Math.round(92 + t * 50)
   );
 }
 let heatmapDirty = true;
@@ -999,9 +1139,12 @@ function isColliding(ix, it) {
 }
 
 function isMarginViolated(ix, it) {
-  if (!hasClearance || isColliding(ix, it)) return false;
-  const v = DATA.clearance_grid[ix][it];
-  return v !== null && liveMargin > 0 && v < liveMargin;
+  if (isColliding(ix, it)) return false;
+  if (hasClearance) {
+    const v = DATA.clearance_grid[ix][it];
+    return v !== null && liveMargin > 0 && v < liveMargin;
+  }
+  return filterPairId === null && DATA.margin_violation_grid && DATA.margin_violation_grid[ix][it] === 1;
 }
 
 function isUnsafe(ix, it) {
@@ -1015,6 +1158,7 @@ function rebuildHeatmapLayer() {
   for (let ix = 0; ix < nx; ix++) {
     const rowOff = (nx - 1 - ix) * nt;
     const cRow = DATA.collision_grid[ix];
+    const mRow = DATA.margin_violation_grid ? DATA.margin_violation_grid[ix] : null;
     const pRow = DATA.colliding_pair_ids[ix];
     const clrRow = hasClearance ? DATA.clearance_grid[ix] : null;
     for (let it = 0; it < nt; it++) {
@@ -1032,6 +1176,9 @@ function rebuildHeatmapLayer() {
           heatmapPixels[rowOff + it] = _CLR_LUT[idx];
           safe++;
         }
+      } else if (filterPairId === null && mRow !== null && mRow[it] === 1) {
+        heatmapPixels[rowOff + it] = _MARG_RGBA;
+        marg++;
       } else {
         heatmapPixels[rowOff + it] = _SAFE_RGBA;
         safe++;
@@ -1041,11 +1188,12 @@ function rebuildHeatmapLayer() {
   heatmapOctx.putImageData(heatmapImgData, 0, 0);
   heatmapDirty = false;
   const tot = nx * nt;
+  const showMarginStat = hasClearance || hasMarginGrid || marg > 0;
   document.getElementById("headerStats").innerHTML =
     `<span>Grid: <strong>${nx}×${nt}</strong></span>` +
-    `<span>Safe: <strong style="color:#34d399">${(100*safe/tot).toFixed(1)}%</strong></span>` +
-    (hasClearance ? `<span>Margin: <strong style="color:#fbbf24">${(100*marg/tot).toFixed(1)}%</strong></span>` : "") +
-    `<span>Colliding: <strong style="color:#f87171">${(100*col/tot).toFixed(1)}%</strong></span>`;
+    `<span>Safe: <strong style="color:#1a7f37">${(100*safe/tot).toFixed(1)}%</strong></span>` +
+    (showMarginStat ? `<span>Margin: <strong style="color:#9a6700">${(100*marg/tot).toFixed(1)}%</strong></span>` : "") +
+    `<span>Colliding: <strong style="color:#c62828">${(100*col/tot).toFixed(1)}%</strong></span>`;
 }
 
 function cellToCanvasCenter(ix, it) {
@@ -1354,25 +1502,35 @@ function findMinimalStraightPath(start, goal) {
 }
 
 function render2D() {
+  syncMapCanvasResolution();
   if (heatmapDirty) rebuildHeatmapLayer();
 
-  ctx.fillStyle = "#0f172a";
+  // Draw crisp pixel-exact heatmap in device pixels (zero bilinear blur!)
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-  const prevSmooth = ctx.imageSmoothingEnabled;
   ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(heatmapOffscreen, PAD.left, PAD.top, plotW, plotH);
-  ctx.imageSmoothingEnabled = prevSmooth;
+  ctx.drawImage(
+    heatmapOffscreen,
+    Math.round(PAD.left * mapDpr),
+    Math.round(PAD.top * mapDpr),
+    Math.round(plotW * mapDpr),
+    Math.round(plotH * mapDpr)
+  );
+
+  // Switch to logical CSS coordinates scaled by DPR for crisp text & hairlines
+  ctx.setTransform(mapDpr, 0, 0, mapDpr, 0, 0);
 
   const cw = plotW / nt;
   const ch = plotH / nx;
 
   // Border & ticks
-  ctx.strokeStyle = "#475569";
+  ctx.strokeStyle = "#c4cbd2";
   ctx.lineWidth = 1;
-  ctx.strokeRect(PAD.left, PAD.top, plotW, plotH);
+  ctx.strokeRect(PAD.left + 0.5, PAD.top + 0.5, plotW - 1, plotH - 1);
 
-  ctx.fillStyle = "#cbd5e1";
-  ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+  ctx.fillStyle = "#57606a";
+  ctx.font = "11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
   ctx.textAlign = "center";
   const xTickCount = Math.min(9, nt);
   for (let i = 0; i < xTickCount; i++) {
@@ -1380,11 +1538,11 @@ function render2D() {
     const px = PAD.left + (it + 0.5) * cw;
     ctx.beginPath();
     ctx.moveTo(px, PAD.top + plotH);
-    ctx.lineTo(px, PAD.top + plotH + 5);
+    ctx.lineTo(px, PAD.top + plotH + 4);
     ctx.stroke();
-    ctx.fillText(thetas[it].toFixed(0), px, PAD.top + plotH + 19);
+    ctx.fillText(thetas[it].toFixed(0), px, PAD.top + plotH + 17);
   }
-  ctx.fillText(`${AX.q2_label} (${AX.q2_unit})`, PAD.left + plotW / 2, canvas.height - 9);
+  ctx.fillText(`${AX.q2_label} (${AX.q2_unit})`, PAD.left + plotW / 2, mapCssH - 8);
 
   ctx.textAlign = "right";
   const yTickCount = Math.min(7, nx);
@@ -1392,14 +1550,14 @@ function render2D() {
     const ix = Math.round(i * (nx - 1) / Math.max(1, yTickCount - 1));
     const py = PAD.top + (nx - 1 - ix + 0.5) * ch;
     ctx.beginPath();
-    ctx.moveTo(PAD.left - 5, py);
+    ctx.moveTo(PAD.left - 4, py);
     ctx.lineTo(PAD.left, py);
     ctx.stroke();
-    ctx.fillText(xs[ix].toFixed(1), PAD.left - 9, py + 4);
+    ctx.fillText(xs[ix].toFixed(1), PAD.left - 8, py + 4);
   }
 
   ctx.save();
-  ctx.translate(16, PAD.top + plotH / 2);
+  ctx.translate(15, PAD.top + plotH / 2);
   ctx.rotate(-Math.PI / 2);
   ctx.textAlign = "center";
   ctx.fillText(`${AX.q1_label} (${AX.q1_unit})`, 0, 0);
@@ -1409,7 +1567,7 @@ function render2D() {
   if (pathStart && pathGoal && minimalWaypoints && minimalWaypoints.length > 2) {
     const s = cellToCanvasCenter(pathStart.ix, pathStart.it);
     const g = cellToCanvasCenter(pathGoal.ix, pathGoal.it);
-    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.strokeStyle = "rgba(31,35,40,0.45)";
     ctx.setLineDash([5, 5]);
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -1421,7 +1579,7 @@ function render2D() {
 
   // Minimal straight-line segments + numbered waypoints
   if (minimalWaypoints && minimalWaypoints.length > 1) {
-    ctx.strokeStyle = "#0f172a";
+    ctx.strokeStyle = "#ffffff";
     ctx.lineWidth = 5;
     ctx.lineJoin = "round";
     ctx.beginPath();
@@ -1432,8 +1590,8 @@ function render2D() {
     });
     ctx.stroke();
 
-    ctx.strokeStyle = "#38bdf8";
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#1659b5";
+    ctx.lineWidth = 2.5;
     ctx.beginPath();
     minimalWaypoints.forEach((pt, idx) => {
       const c = cellToCanvasCenter(pt.ix, pt.it);
@@ -1445,26 +1603,26 @@ function render2D() {
     minimalWaypoints.forEach((pt, idx) => {
       const c = cellToCanvasCenter(pt.ix, pt.it);
       const isEnd = idx === 0 || idx === minimalWaypoints.length - 1;
-      ctx.fillStyle = idx === 0 ? "#22d3ee" : (idx === minimalWaypoints.length - 1 ? "#a855f7" : "#f8fafc");
-      ctx.strokeStyle = "#0f172a";
-      ctx.lineWidth = 2;
+      ctx.fillStyle = idx === 0 ? "#1659b5" : (idx === minimalWaypoints.length - 1 ? "#1f2328" : "#ffffff");
+      ctx.strokeStyle = "#1659b5";
+      ctx.lineWidth = 1.8;
       ctx.beginPath();
       ctx.arc(c.cx, c.cy, isEnd ? 8 : 7, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = "#0f172a";
-      ctx.font = "bold 10px ui-sans-serif, system-ui, sans-serif";
+      ctx.fillStyle = isEnd ? "#ffffff" : "#1f2328";
+      ctx.font = "600 10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
       ctx.textAlign = "center";
       ctx.fillText(String(idx), c.cx, c.cy + 3.5);
     });
   } else if (pathStart) {
     const c = cellToCanvasCenter(pathStart.ix, pathStart.it);
-    ctx.fillStyle = "#22d3ee";
-    ctx.strokeStyle = "#0f172a";
+    ctx.fillStyle = "#1659b5";
+    ctx.strokeStyle = "#ffffff";
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(c.cx, c.cy, 7, 0, Math.PI * 2);
+    ctx.arc(c.cx, c.cy, 6.5, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
   }
@@ -1472,11 +1630,11 @@ function render2D() {
   // Animated playhead marker
   if (animPose) {
     const c = cellToCanvasCenter(animPose.ix, animPose.it);
-    ctx.fillStyle = "#fde047";
-    ctx.strokeStyle = "#0f172a";
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = "#1659b5";
     ctx.lineWidth = 2.5;
     ctx.beginPath();
-    ctx.arc(c.cx, c.cy, 7, 0, Math.PI * 2);
+    ctx.arc(c.cx, c.cy, 6.5, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
   }
@@ -1485,7 +1643,7 @@ function render2D() {
   const active = animPose ? { ix: Math.round(animPose.ix), it: Math.round(animPose.it) } : (hoverCell || lockedCell);
   if (active) {
     const c = cellToCanvasCenter(active.ix, active.it);
-    ctx.strokeStyle = "rgba(255,255,255,0.6)";
+    ctx.strokeStyle = "rgba(31,35,40,0.35)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(PAD.left, c.cy);
@@ -1494,8 +1652,11 @@ function render2D() {
     ctx.lineTo(c.cx, PAD.top + plotH);
     ctx.stroke();
     ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 2;
-    ctx.strokeRect(c.cx - Math.max(cw/2, 3), c.cy - Math.max(ch/2, 3), Math.max(cw, 6), Math.max(ch, 6));
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(c.cx - Math.max(cw/2, 3.5), c.cy - Math.max(ch/2, 3.5), Math.max(cw, 7), Math.max(ch, 7));
+    ctx.strokeStyle = "#1f2328";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(c.cx - Math.max(cw/2, 3.5), c.cy - Math.max(ch/2, 3.5), Math.max(cw, 7), Math.max(ch, 7));
   }
 }
 
@@ -1540,12 +1701,13 @@ function showPose(cell, continuousPose = null) {
 
   let pairHtml = "";
   if (colPairs.length > 0) {
-    pairHtml = `<div style="margin-top:8px;font-size:12px;color:#fca5a5;"><strong>Colliding Pairs (${colPairs.length}):</strong><ul style="margin:4px 0 0 18px;padding:0;max-height:110px;overflow-y:auto;">` +
+    pairHtml = `<div style="margin-top:8px;font-size:12px;color:#c62828;"><strong>Colliding Pairs (${colPairs.length}):</strong><ul style="margin:4px 0 0 18px;padding:0;max-height:110px;overflow-y:auto;">` +
       colPairs.slice(0, 15).map(p => `<li>${p}</li>`).join("") +
       (colPairs.length > 15 ? `<li>…and ${colPairs.length - 15} more</li>` : "") +
       `</ul></div>`;
   } else {
-    pairHtml = `<div style="margin-top:8px;font-size:12px;color:#94a3b8;"><strong>Closest Pair:</strong> ${closestLabel}</div>`;
+    const clrColor = mviol ? "#9a6700" : "#57606a";
+    pairHtml = `<div style="margin-top:8px;font-size:12px;color:${clrColor};"><strong>Closest Pair:</strong> ${closestLabel}</div>`;
   }
 
   document.getElementById("poseInfo").innerHTML =
@@ -1553,7 +1715,7 @@ function showPose(cell, continuousPose = null) {
     `<div class="kv">` +
     `<div class="k">${AX.q1_label}</div><div><strong>${xVal.toFixed(3)} ${AX.q1_unit}</strong></div>` +
     `<div class="k">${AX.q2_label}</div><div><strong>${thVal.toFixed(2)} ${AX.q2_unit}</strong></div>` +
-    `<div class="k">Clearance</div><div><strong>${clr === null ? "—" : clr.toFixed(4) + " " + DATA.units.clearance}</strong></div>` +
+    `<div class="k">Clearance</div><div><strong>${clr === null ? (mviol ? `< ${DATA.summary.clearance_margin} ${DATA.units.clearance}` : "—") : clr.toFixed(4) + " " + DATA.units.clearance}</strong></div>` +
     `</div>${pairHtml}`;
 
   if (visualizer3D) {
@@ -1567,7 +1729,7 @@ function stopAnimation() {
   if (animRaf) cancelAnimationFrame(animRaf);
   animRaf = null;
   const btn = document.getElementById("playPathBtn");
-  btn.textContent = "▶ Play Path";
+  btn.textContent = "Play path";
   btn.classList.remove("active");
 }
 
@@ -1936,7 +2098,7 @@ function createWebGLVisualizer(glCanvas, vizData) {
     gl.useProgram(lprog);
     gl.uniformMatrix4fv(gl.getUniformLocation(lprog, "uProj"), false, proj);
     gl.uniformMatrix4fv(gl.getUniformLocation(lprog, "uView"), false, view);
-    gl.uniform4f(gl.getUniformLocation(lprog, "uCol"), 0.28, 0.35, 0.45, 0.45);
+    gl.uniform4f(gl.getUniformLocation(lprog, "uCol"), 0.62, 0.67, 0.74, 0.55);
     const laPos = gl.getAttribLocation(lprog, "aPos");
     gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
     gl.enableVertexAttribArray(laPos);
@@ -1949,9 +2111,9 @@ function createWebGLVisualizer(glCanvas, vizData) {
     gl.uniformMatrix4fv(uView, false, view);
 
     const groupStyles = [
-      ["static", mat4Identity(), [0.58, 0.64, 0.72]],
-      ["elevator", curElevMat, [0.23, 0.51, 0.96]],
-      ["arm", curArmMat, [0.06, 0.73, 0.51]],
+      ["static", mat4Identity(), [0.56, 0.60, 0.66]],
+      ["elevator", curElevMat, [0.12, 0.42, 0.84]],
+      ["arm", curArmMat, [0.12, 0.62, 0.33]],
     ];
 
     for (const [gName, modelMat, rgb] of groupStyles) {
@@ -1974,7 +2136,7 @@ function createWebGLVisualizer(glCanvas, vizData) {
       if (curCollidingNames.size > 0) {
         gl.enable(gl.POLYGON_OFFSET_FILL);
         gl.polygonOffset(-1.5, -1.5);
-        gl.uniform3f(uColor, 0.96, 0.22, 0.22);
+        gl.uniform3f(uColor, 0.85, 0.18, 0.13);
         for (const cname of curCollidingNames) {
           const span = m.partMap.get(cname);
           if (span) gl.drawArrays(gl.TRIANGLES, span[0], span[1]);
@@ -2056,13 +2218,18 @@ const visualizer3D = createWebGLVisualizer(document.getElementById("glCanvas"), 
 // =============================================================================
 function canvasEventToCell(e) {
   const rect = canvas.getBoundingClientRect();
-  const sx = (e.clientX - rect.left) * (canvas.width / rect.width);
-  const sy = (e.clientY - rect.top) * (canvas.height / rect.height);
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
   if (sx < PAD.left || sx > PAD.left + plotW || sy < PAD.top || sy > PAD.top + plotH) return null;
   const it = Math.min(nt - 1, Math.max(0, Math.floor(((sx - PAD.left) / plotW) * nt)));
   const ix = Math.min(nx - 1, Math.max(0, nx - 1 - Math.floor(((sy - PAD.top) / plotH) * nx)));
   return { ix, it };
 }
+
+if (typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(() => { render2D(); }).observe(canvas);
+}
+window.addEventListener("resize", () => { render2D(); });
 
 canvas.addEventListener("mousemove", (e) => {
   if (animPlaying) return;
@@ -2124,7 +2291,7 @@ marginSlider.addEventListener("input", () => {
 
 document.getElementById("pathModeBtn").addEventListener("click", (e) => {
   pathMode = !pathMode;
-  e.target.textContent = pathMode ? "Path Planner: On" : "Path Planner: Off";
+  e.target.textContent = pathMode ? "Path planner: On" : "Path planner: Off";
   e.target.classList.toggle("active", pathMode);
   if (pathMode && !pathStart) updatePath();
 });
@@ -2139,7 +2306,7 @@ document.getElementById("playPathBtn").addEventListener("click", (e) => {
     animPlaying = true;
     animFrac = 0;
     lastAnimTs = 0;
-    e.target.textContent = "⏸ Pause";
+    e.target.textContent = "Pause";
     e.target.classList.add("active");
     animRaf = requestAnimationFrame(tickAnimation);
   }

@@ -280,10 +280,10 @@ class SweepRequest:
     q2_unit: str = "deg"
     q1_min: float = 0.0
     q1_max: float = 30.0
-    q1_steps: int = 61
+    q1_steps: int = 121
     q2_min: float = -180.0
     q2_max: float = 180.0
-    q2_steps: int = 121
+    q2_steps: int = 241
     invert_q1: bool = False
     invert_q2: bool = False
 
@@ -323,13 +323,13 @@ def _parse_sweep_request(data: dict[str, Any]) -> SweepRequest:
     if not isinstance(j1, str) or not j1 or not isinstance(j2, str) or not j2:
         raise _APIError(422, "Missing required fields `joint1_mate` and `joint2_mate`.")
     try:
-        q1_steps = int(data.get("q1_steps", 61))
-        q2_steps = int(data.get("q2_steps", 121))
+        q1_steps = int(data.get("q1_steps", 121))
+        q2_steps = int(data.get("q2_steps", 241))
         q1_min = float(data.get("q1_min", 0.0))
         q1_max = float(data.get("q1_max", 30.0))
         q2_min = float(data.get("q2_min", -180.0))
         q2_max = float(data.get("q2_max", 180.0))
-        clearance_margin = float(data.get("clearance_margin", 0.25))
+        clearance_margin = max(0.0, float(data.get("clearance_margin", 0.25)))
     except (TypeError, ValueError) as exc:
         raise _APIError(422, f"Invalid numeric sweep parameter: {exc}") from exc
 
@@ -748,6 +748,7 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                     q2_vals,
                     compute_clearance=cfg.collision.compute_clearance,
                     clearance_margin_m=margin_m,
+                    check_margin_when_fast=margin_m > 0.0,
                     ignore_always_colliding_pairs=cfg.collision.ignore_always_colliding_pairs,
                     workers=1,
                     progress_callback=_sw_prog,
@@ -952,7 +953,7 @@ _PANEL_HTML = r"""<!DOCTYPE html>
   html, body {
     margin: 0;
     padding: 0;
-    background: var(--os-bg);
+    background: #eef0f3;
     color: var(--os-text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     font-size: 12px;
@@ -964,6 +965,12 @@ _PANEL_HTML = r"""<!DOCTYPE html>
     margin: 0 auto;
     min-height: 100vh;
     background: var(--os-bg);
+  }
+  @media (min-width: 462px) {
+    .shell {
+      border-left: 1px solid var(--os-border);
+      border-right: 1px solid var(--os-border);
+    }
   }
 
   /* Top header bar matching Onshape right-panel chrome */
@@ -1284,14 +1291,41 @@ _PANEL_HTML = r"""<!DOCTYPE html>
   }
   .leg-item { display: inline-flex; align-items: center; gap: 4px; }
   .leg-swatch { width: 8px; height: 8px; border-radius: 1px; display: inline-block; }
+  .inline-field {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--os-divider);
+  }
+  .inline-field label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--os-text);
+  }
+  .inline-field .unit-wrap {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .inline-field input[type="number"] {
+    width: 82px;
+    margin-top: 0;
+    text-align: right;
+  }
+  .pose-state.warn { background: var(--os-warn-bg); color: var(--os-warn); border: 1px solid #ead18d; }
+  .pose-pairs.warn { color: var(--os-warn); }
   #mapCanvas {
     width: 100%;
-    height: auto;
+    height: 256px;
     display: block;
     border: 1px solid var(--os-border);
     border-radius: var(--radius);
     cursor: crosshair;
     background: #ffffff;
+    image-rendering: pixelated;
   }
   .pose-box {
     margin-top: 8px;
@@ -1351,7 +1385,6 @@ _PANEL_HTML = r"""<!DOCTYPE html>
       </svg>
       <span>Interference Checker</span>
     </h1>
-    <span id="authBadge" class="status-pill info"><span class="status-dot"></span><span id="authBadgeText">Checking…</span></span>
   </header>
 
   <div id="errBox" class="banner banner-err hidden"></div>
@@ -1370,7 +1403,6 @@ _PANEL_HTML = r"""<!DOCTYPE html>
   <section id="setupCard" class="section">
     <div class="section-hdr">
       <h2 class="section-title">Joints &amp; Range</h2>
-      <span id="topoBadge" class="meta-tag">2-DOF</span>
     </div>
 
     <div id="urlInputWrap" class="hidden" style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--os-divider);">
@@ -1398,7 +1430,7 @@ _PANEL_HTML = r"""<!DOCTYPE html>
       <div class="grid3">
         <label class="fld">Min <input id="q1Min" type="number" step="any" value="0" /></label>
         <label class="fld">Max <input id="q1Max" type="number" step="any" value="30" /></label>
-        <label class="fld">Steps <input id="q1Steps" type="number" min="5" max="301" value="61" /></label>
+        <label class="fld">Steps <input id="q1Steps" type="number" min="5" max="301" value="121" /></label>
       </div>
       <div class="row" style="margin-top:6px;">
         <label class="check-inline"><input type="checkbox" id="inv1" /> Invert direction</label>
@@ -1423,10 +1455,18 @@ _PANEL_HTML = r"""<!DOCTYPE html>
       <div class="grid3">
         <label class="fld">Min <input id="q2Min" type="number" step="any" value="-180" /></label>
         <label class="fld">Max <input id="q2Max" type="number" step="any" value="180" /></label>
-        <label class="fld">Steps <input id="q2Steps" type="number" min="5" max="721" value="121" /></label>
+        <label class="fld">Steps <input id="q2Steps" type="number" min="5" max="721" value="241" /></label>
       </div>
       <div class="row" style="margin-top:6px;">
         <label class="check-inline"><input type="checkbox" id="inv2" /> Invert direction</label>
+      </div>
+    </div>
+
+    <div class="inline-field">
+      <label for="marginInput">Clearance offset</label>
+      <div class="unit-wrap">
+        <input id="marginInput" type="number" min="0" step="0.05" value="0.25" />
+        <span class="hint">in</span>
       </div>
     </div>
 
@@ -1526,17 +1566,9 @@ let minimalWps = null;
 
 const PICK_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="4.5" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`;
 
-function setAuthBadge(state, label) {
-  const badge = document.getElementById("authBadge");
-  const text = document.getElementById("authBadgeText");
-  badge.className = `status-pill ${state}`;
-  text.textContent = label;
-}
-
 function handleUnauthorized(msg) {
   sessionToken = "";
   sessionStorage.removeItem("ic_session_token");
-  setAuthBadge("warn", "Signed out");
   document.getElementById("authCard").classList.remove("hidden");
   document.getElementById("setupCard").classList.add("hidden");
   showError(msg || "Session expired. Please sign in with Onshape again.");
@@ -1756,8 +1788,8 @@ function updateJointDefaults(slot, autoInvert = true) {
 
   const span = Math.max(1e-3, qMax - qMin);
   const steps = isPris
-    ? Math.max(21, Math.min(151, Math.round(span / 0.5) + 1))
-    : Math.max(37, Math.min(181, Math.round(span / 3.0) + 1));
+    ? Math.max(41, Math.min(301, Math.round(span / 0.25) + 1))
+    : Math.max(73, Math.min(361, Math.round(span / 1.5) + 1));
 
   document.getElementById(slot === 1 ? "q1Min" : "q2Min").value = Number(qMin.toFixed(3));
   document.getElementById(slot === 1 ? "q1Max" : "q2Max").value = Number(qMax.toFixed(3));
@@ -1829,7 +1861,6 @@ async function inspectAssembly() {
     }
     updateJointDefaults(1);
     updateJointDefaults(2);
-    document.getElementById("topoBadge").textContent = data.topology.charAt(0).toUpperCase() + data.topology.slice(1);
     document.getElementById("runBtn").disabled = data.movable_mates.length < 2;
   } catch (e) {
     showError(e.message);
@@ -1841,7 +1872,6 @@ async function initAuth() {
     const r = await fetch("/api/auth/status", { headers: authHeaders() });
     const st = await r.json();
     if (st.authenticated) {
-      setAuthBadge("ok", st.mode === "oauth" ? "Connected" : "API key");
       document.getElementById("authCard").classList.add("hidden");
       document.getElementById("setupCard").classList.remove("hidden");
       if (!QP.get("documentId") && !QP.get("url")) {
@@ -1850,7 +1880,6 @@ async function initAuth() {
         await inspectAssembly();
       }
     } else {
-      setAuthBadge("warn", "Signed out");
       document.getElementById("authCard").classList.remove("hidden");
       document.getElementById("setupCard").classList.add("hidden");
     }
@@ -1916,6 +1945,7 @@ document.getElementById("runBtn").addEventListener("click", async () => {
     invert_q1: document.getElementById("inv1").checked,
     invert_q2: document.getElementById("inv2").checked,
     fast: document.getElementById("fastSelect").value === "true",
+    clearance_margin: Math.max(0, parseFloat(document.getElementById("marginInput").value) || 0),
     check_link2_vs_static: document.getElementById("chkL2S").checked,
     check_link2_vs_link1: document.getElementById("chkL2L1").checked,
     check_link1_vs_static: document.getElementById("chkL1S").checked,
@@ -1986,8 +2016,31 @@ document.getElementById("popoutBtn").addEventListener("click", () => {
 const mapCanvas = document.getElementById("mapCanvas");
 const mctx = mapCanvas.getContext("2d");
 const PAD = { left: 38, right: 10, top: 10, bottom: 26 };
-const PW = mapCanvas.width - PAD.left - PAD.right;
-const PH = mapCanvas.height - PAD.top - PAD.bottom;
+let mapCssW = 340, mapCssH = 256, mapDpr = 1;
+
+function syncMapCanvasResolution() {
+  const cw = Math.max(240, Math.round(mapCanvas.clientWidth || 340));
+  const ch = Math.max(180, Math.round(mapCanvas.clientHeight || 256));
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const bw = Math.round(cw * dpr);
+  const bh = Math.round(ch * dpr);
+  if (mapCanvas.width !== bw || mapCanvas.height !== bh) {
+    mapCanvas.width = bw;
+    mapCanvas.height = bh;
+  }
+  mapCssW = cw;
+  mapCssH = ch;
+  mapDpr = dpr;
+}
+
+function mapPlotRect() {
+  return {
+    x: PAD.left,
+    y: PAD.top,
+    w: Math.max(10, mapCssW - PAD.left - PAD.right),
+    h: Math.max(10, mapCssH - PAD.top - PAD.bottom),
+  };
+}
 
 function isUnsafe(ix, it) {
   return DATA.collision_grid[ix][it] === 1 || DATA.margin_violation_grid[ix][it] === 1;
@@ -2091,8 +2144,6 @@ function loadSweepResult(payload, canDrive) {
   lockedCell = { ix: Math.floor(DATA.x_values.length / 2), it: Math.floor(DATA.theta_values.length / 2) };
   document.getElementById("mapCard").classList.remove("hidden");
   document.getElementById("driveBtn").classList.toggle("hidden", !canDrive);
-  const topo = (DATA.axes?.topology || "serial");
-  document.getElementById("topoBadge").textContent = topo.charAt(0).toUpperCase() + topo.slice(1);
 
   const pct = (100 * DATA.summary.safe_poses / Math.max(1, DATA.summary.total_poses)).toFixed(1);
   document.getElementById("mapStats").textContent = `${pct}% safe`;
@@ -2118,43 +2169,57 @@ function loadSweepResult(payload, canDrive) {
     }
   }
   octx.putImageData(imgData, 0, 0);
+  syncMapCanvasResolution();
   renderPanelMap();
   updatePoseReadout(lockedCell);
 }
 
 function cellCenter(ix, it) {
   const nx = DATA.x_values.length, nt = DATA.theta_values.length;
+  const pr = mapPlotRect();
   return {
-    cx: PAD.left + (it + 0.5) * (PW / nt),
-    cy: PAD.top + (nx - 1 - ix + 0.5) * (PH / nx),
+    cx: pr.x + (it + 0.5) * (pr.w / nt),
+    cy: pr.y + (nx - 1 - ix + 0.5) * (pr.h / nx),
   };
 }
 
 function renderPanelMap() {
   if (!DATA || !heatmapOffscreen) return;
+  syncMapCanvasResolution();
   const nx = DATA.x_values.length, nt = DATA.theta_values.length;
+  const pr = mapPlotRect();
+
+  // Draw crisp pixel-exact heatmap in device pixels (zero bilinear blur!)
+  mctx.setTransform(1, 0, 0, 1, 0, 0);
   mctx.fillStyle = "#ffffff";
   mctx.fillRect(0, 0, mapCanvas.width, mapCanvas.height);
-  const prevSmooth = mctx.imageSmoothingEnabled;
   mctx.imageSmoothingEnabled = false;
-  mctx.drawImage(heatmapOffscreen, PAD.left, PAD.top, PW, PH);
-  mctx.imageSmoothingEnabled = prevSmooth;
+  mctx.drawImage(
+    heatmapOffscreen,
+    Math.round(pr.x * mapDpr),
+    Math.round(pr.y * mapDpr),
+    Math.round(pr.w * mapDpr),
+    Math.round(pr.h * mapDpr)
+  );
+
+  // Switch to logical CSS coordinates scaled by DPR for crisp text & hairlines
+  mctx.setTransform(mapDpr, 0, 0, mapDpr, 0, 0);
   mctx.strokeStyle = "#c4cbd2";
   mctx.lineWidth = 1;
-  mctx.strokeRect(PAD.left + 0.5, PAD.top + 0.5, PW - 1, PH - 1);
+  mctx.strokeRect(pr.x + 0.5, pr.y + 0.5, pr.w - 1, pr.h - 1);
 
   // Clean CAD axis labels
   mctx.fillStyle = "#57606a";
   mctx.font = "10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
   mctx.textAlign = "center";
   const ax = DATA.axes || { q1_label: "q1", q2_label: "q2", q1_unit: DATA.units.x, q2_unit: DATA.units.theta };
-  mctx.fillText(`${ax.q2_label} (${ax.q2_unit})`, PAD.left + PW / 2, mapCanvas.height - 6);
+  mctx.fillText(`${ax.q2_label} (${ax.q2_unit})`, pr.x + pr.w / 2, mapCssH - 6);
   mctx.textAlign = "left";
-  mctx.fillText(DATA.theta_values[0].toFixed(0), PAD.left, mapCanvas.height - 6);
+  mctx.fillText(DATA.theta_values[0].toFixed(0), pr.x, mapCssH - 6);
   mctx.textAlign = "right";
-  mctx.fillText(DATA.theta_values[nt - 1].toFixed(0), PAD.left + PW, mapCanvas.height - 6);
-  mctx.fillText(DATA.x_values[nx - 1].toFixed(0), PAD.left - 5, PAD.top + 9);
-  mctx.fillText(DATA.x_values[0].toFixed(0), PAD.left - 5, PAD.top + PH);
+  mctx.fillText(DATA.theta_values[nt - 1].toFixed(0), pr.x + pr.w, mapCssH - 6);
+  mctx.fillText(DATA.x_values[nx - 1].toFixed(0), pr.x - 5, pr.y + 9);
+  mctx.fillText(DATA.x_values[0].toFixed(0), pr.x - 5, pr.y + pr.h);
 
   if (minimalWps && minimalWps.length > 1) {
     mctx.strokeStyle = "#ffffff"; mctx.lineWidth = 4;
@@ -2190,26 +2255,45 @@ function updatePoseReadout(cell) {
   if (!DATA || !cell) return;
   const ax = DATA.axes || { q1_label: "q1", q2_label: "q2", q1_unit: DATA.units.x, q2_unit: DATA.units.theta };
   const col = DATA.collision_grid[cell.ix][cell.it] === 1;
+  const marg = !col && DATA.margin_violation_grid[cell.ix][cell.it] === 1;
   const q1 = DATA.x_values[cell.ix], q2 = DATA.theta_values[cell.it];
   const pairs = DATA.colliding_pair_ids[cell.ix][cell.it].map(id => DATA.pair_labels[id]);
+  const clrVal = DATA.clearance_grid ? DATA.clearance_grid[cell.ix][cell.it] : null;
+  const closestId = DATA.closest_pair_ids ? DATA.closest_pair_ids[cell.ix][cell.it] : null;
+  const closestLbl = (closestId !== null && closestId !== undefined) ? DATA.pair_labels[closestId] : null;
+  const stCls = col ? "col" : (marg ? "warn" : "ok");
+  const stTxt = col ? "COLLISION" : (marg ? "MARGIN" : "SAFE");
+  const clrTxt = (clrVal !== null && clrVal !== undefined && !col) ? ` · clr ${Number(clrVal).toFixed(2)} ${DATA.units.clearance}` : "";
+  let detailHtml = "";
+  if (pairs.length) {
+    detailHtml = `<div class="pose-pairs">${pairs[0]}${pairs.length > 1 ? ` (+${pairs.length - 1} more)` : ""}</div>`;
+  } else if (marg && closestLbl) {
+    detailHtml = `<div class="pose-pairs warn">Within ${DATA.summary.clearance_margin} ${DATA.units.clearance}: ${closestLbl}</div>`;
+  }
   document.getElementById("poseLine").innerHTML =
-    `<span class="pose-state ${col ? "col" : "ok"}">${col ? "COLLISION" : "SAFE"}</span>` +
-    `<strong>${ax.q1_label}</strong> ${q1.toFixed(2)} ${ax.q1_unit} · <strong>${ax.q2_label}</strong> ${q2.toFixed(1)} ${ax.q2_unit}` +
-    (pairs.length ? `<div class="pose-pairs">${pairs[0]}${pairs.length > 1 ? ` (+${pairs.length - 1} more)` : ""}</div>` : "");
+    `<span class="pose-state ${stCls}">${stTxt}</span>` +
+    `<strong>${ax.q1_label}</strong> ${q1.toFixed(2)} ${ax.q1_unit} · <strong>${ax.q2_label}</strong> ${q2.toFixed(1)} ${ax.q2_unit}${clrTxt}` +
+    detailHtml;
 }
 
 function evToCell(e) {
   if (!DATA) return null;
   const rect = mapCanvas.getBoundingClientRect();
-  const sx = (e.clientX - rect.left) * (mapCanvas.width / rect.width);
-  const sy = (e.clientY - rect.top) * (mapCanvas.height / rect.height);
-  if (sx < PAD.left || sx > PAD.left + PW || sy < PAD.top || sy > PAD.top + PH) return null;
+  const pr = mapPlotRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
+  if (sx < pr.x || sx > pr.x + pr.w || sy < pr.y || sy > pr.y + pr.h) return null;
   const nx = DATA.x_values.length, nt = DATA.theta_values.length;
   return {
-    it: Math.min(nt - 1, Math.max(0, Math.floor(((sx - PAD.left) / PW) * nt))),
-    ix: Math.min(nx - 1, Math.max(0, nx - 1 - Math.floor(((sy - PAD.top) / PH) * nx))),
+    it: Math.min(nt - 1, Math.max(0, Math.floor(((sx - pr.x) / pr.w) * nt))),
+    ix: Math.min(nx - 1, Math.max(0, nx - 1 - Math.floor(((sy - pr.y) / pr.h) * nx))),
   };
 }
+
+if (typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(() => { if (DATA) renderPanelMap(); }).observe(mapCanvas);
+}
+window.addEventListener("resize", () => { if (DATA) renderPanelMap(); });
 
 mapCanvas.addEventListener("mousemove", (e) => {
   hoverCell = evToCell(e);

@@ -639,6 +639,7 @@ class CollisionEngine:
         compute_clearance: bool,
         upper_bound_m: float = float("inf"),
         b_indices: np.ndarray | None = None,
+        stop_on_below_ub: bool = False,
     ) -> tuple[bool, float | None, list[tuple[str, str]], tuple[str, str] | None]:
         """Exact vectorized part-pair AABB overlap + branch-and-bound distance check."""
         na = len(a_mins)
@@ -728,6 +729,8 @@ class CollisionEngine:
                 best_dist = dv
                 best_d2 = dv * dv
                 best_pair = (names_a[i], names_b[j])
+                if stop_on_below_ub and dv < upper_bound_m:
+                    return False, best_dist, [], best_pair
 
         if best_pair is None:
             return False, None, [], None
@@ -836,6 +839,7 @@ class CollisionEngine:
         *,
         compute_clearance: bool = True,
         clearance_margin_m: float = 0.0,
+        check_margin_when_fast: bool = False,
         ignore_always_colliding_pairs: bool = False,
         workers: int | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
@@ -860,6 +864,13 @@ class CollisionEngine:
         total = nx * nt
         is_serial = self.kinematics.topology == "serial"
         is_j1_prismatic = self.kinematics.joint1.kind == "prismatic"
+        margin_only = (
+            (not compute_clearance)
+            and check_margin_when_fast
+            and (clearance_margin_m > 0.0)
+        )
+        need_dist = compute_clearance or margin_only
+        base_ub = clearance_margin_m if margin_only else float("inf")
 
         if workers is None:
             cpu_cnt = os.cpu_count() or 1
@@ -903,7 +914,7 @@ class CollisionEngine:
         if is_serial:
             if self.check_arm_vs_elevator and has_arm and len(elev_mins_0) > 0 and not self._all_ignored[("arm", "elevator")]:
                 self._set_group_transform("elevator", self._identity_tf)
-                if compute_clearance and nt >= 48 and n_workers_1d > 1:
+                if need_dist and nt >= 48 and n_workers_1d > 1:
                     self._warm_geometries(
                         {
                             "arm": set(range(len(self._parts_by_group["arm"]))),
@@ -921,11 +932,13 @@ class CollisionEngine:
                         arm_b1_0[it],
                         elev_mins_0,
                         elev_maxs_0,
-                        compute_clearance=compute_clearance,
+                        compute_clearance=need_dist,
+                        upper_bound_m=base_ub,
+                        stop_on_below_ub=margin_only,
                     )
 
                 arm_elev_cache = self._run_1d_eval(
-                    _eval_ae, nt, n_workers_1d, parallelize=(compute_clearance and nt >= 48)
+                    _eval_ae, nt, n_workers_1d, parallelize=(need_dist and nt >= 48)
                 )
                 if ignore_always_colliding_pairs and nt > 1:
                     ae_counts: Counter[tuple[str, str]] = Counter()
@@ -940,6 +953,7 @@ class CollisionEngine:
                             thetas,
                             compute_clearance=compute_clearance,
                             clearance_margin_m=clearance_margin_m,
+                            check_margin_when_fast=check_margin_when_fast,
                             ignore_always_colliding_pairs=True,
                             workers=workers,
                             progress_callback=progress_callback,
@@ -955,7 +969,7 @@ class CollisionEngine:
         else:
             arm_elev_cache = [(False, None, [], None)] * nt
             if self.check_arm_vs_static and has_arm and len(stat_mins) > 0 and not self._all_ignored[("arm", "static")]:
-                if compute_clearance and nt >= 48 and n_workers_1d > 1:
+                if need_dist and nt >= 48 and n_workers_1d > 1:
                     self._warm_geometries(
                         {
                             "arm": set(range(len(self._parts_by_group["arm"]))),
@@ -973,11 +987,13 @@ class CollisionEngine:
                         arm_b1_0[it],
                         stat_mins,
                         stat_maxs,
-                        compute_clearance=compute_clearance,
+                        compute_clearance=need_dist,
+                        upper_bound_m=base_ub,
+                        stop_on_below_ub=margin_only,
                     )
 
                 arm_static_1d_cache = self._run_1d_eval(
-                    _eval_as_1d, nt, n_workers_1d, parallelize=(compute_clearance and nt >= 48)
+                    _eval_as_1d, nt, n_workers_1d, parallelize=(need_dist and nt >= 48)
                 )
             else:
                 arm_static_1d_cache = [(False, None, [], None)] * nt
@@ -990,7 +1006,7 @@ class CollisionEngine:
             and len(stat_mins) > 0
             and not self._all_ignored[("elevator", "static")]
         ):
-            if compute_clearance and nx >= 48 and n_workers_1d > 1:
+            if need_dist and nx >= 48 and n_workers_1d > 1:
                 self._warm_geometries(
                     {
                         "elevator": set(range(len(self._parts_by_group["elevator"]))),
@@ -1010,11 +1026,13 @@ class CollisionEngine:
                     eb1,
                     stat_mins,
                     stat_maxs,
-                    compute_clearance=compute_clearance,
+                    compute_clearance=need_dist,
+                    upper_bound_m=base_ub,
+                    stop_on_below_ub=margin_only,
                 )
 
             elev_static_cache = self._run_1d_eval(
-                _eval_es, nx, n_workers_1d, parallelize=(compute_clearance and nx >= 48)
+                _eval_es, nx, n_workers_1d, parallelize=(need_dist and nx >= 48)
             )
         else:
             elev_static_cache = [(False, None, [], None)] * nx
@@ -1064,7 +1082,7 @@ class CollisionEngine:
 
                     dist_arm: set[int] = set()
                     dist_stat: set[int] = set()
-                    if compute_clearance:
+                    if need_dist:
                         # Check whether we have finite upper bounds from arm_vs_elevator or elev_vs_static
                         es_dists = [r[1] for r in elev_static_cache if not r[0] and r[1] is not None]
                         es_finite_all = (
@@ -1073,14 +1091,15 @@ class CollisionEngine:
                             and len(stat_mins) > 0
                             and all(r[0] or r[1] is not None for r in elev_static_cache)
                         )
-                        es_max_ub = max(es_dists) if es_finite_all and es_dists else float("inf")
+                        es_max_ub = max(es_dists) if es_finite_all and es_dists else base_ub
                         ae_finite_all = self.check_arm_vs_elevator and len(elev_mins_0) > 0
-                        if ae_finite_all or es_finite_all:
+                        if margin_only or ae_finite_all or es_finite_all:
                             for it in range(nt):
                                 ae_col, ae_dist, _, _ = arm_elev_cache[it]
                                 if ae_col:
                                     continue
                                 ub_it = min(
+                                    base_ub,
                                     ae_dist if ae_dist is not None else float("inf"),
                                     es_max_ub,
                                 )
@@ -1108,7 +1127,7 @@ class CollisionEngine:
                     self._warm_geometries(
                         {"arm": active_arm, "static": active_stat}, need_dist=False
                     )
-                    if compute_clearance and (dist_arm or dist_stat):
+                    if need_dist and (dist_arm or dist_stat):
                         self._warm_geometries(
                             {"arm": dist_arm, "static": dist_stat}, need_dist=True
                         )
@@ -1118,7 +1137,7 @@ class CollisionEngine:
                             "arm": set(range(len(self._parts_by_group["arm"]))),
                             "static": set(range(len(self._parts_by_group["static"]))),
                         },
-                        need_dist=compute_clearance,
+                        need_dist=need_dist,
                     )
             elif has_parallel_ae:
                 self._warm_geometries(
@@ -1126,19 +1145,19 @@ class CollisionEngine:
                         "arm": set(range(len(self._parts_by_group["arm"]))),
                         "elevator": set(range(len(self._parts_by_group["elevator"]))),
                     },
-                    need_dist=compute_clearance,
+                    need_dist=need_dist,
                 )
 
         collision_grid = np.zeros((nx, nt), dtype=bool)
         clearance_grid = (
-            np.full((nx, nt), np.nan, dtype=np.float64) if compute_clearance else None
+            np.full((nx, nt), np.nan, dtype=np.float64) if need_dist else None
         )
         pairs_grid: list[list[list[tuple[str, str]]]] = [
             [[] for _ in range(nt)] for _ in range(nx)
         ]
         closest_grid: list[list[tuple[str, str] | None]] | None = (
             [[None for _ in range(nt)] for _ in range(nx)]
-            if compute_clearance
+            if need_dist
             else None
         )
 
@@ -1154,17 +1173,17 @@ class CollisionEngine:
             es_col, es_dist, es_pairs, es_closest = elev_static_cache[ix]
 
             row_col = np.zeros(nt, dtype=bool)
-            row_clr = np.full(nt, np.nan, dtype=np.float64) if compute_clearance else None
+            row_clr = np.full(nt, np.nan, dtype=np.float64) if need_dist else None
             row_pairs: list[list[tuple[str, str]]] = [[] for _ in range(nt)]
             row_closest: list[tuple[str, str] | None] | None = (
-                [None for _ in range(nt)] if compute_clearance else None
+                [None for _ in range(nt)] if need_dist else None
             )
 
             if is_serial and has_serial_as and is_j1_prismatic:
                 # Union AABB prefilter across all nt angles against all static parts at once!
                 u0_row = arm_u0_0 + shift
                 u1_row = arm_u1_0 + shift
-                if not compute_clearance:
+                if not need_dist:
                     row_ov = (
                         (u0_row[:, 0:1] <= stat_maxs[:, 0])
                         & (stat_mins[:, 0] <= u1_row[:, 0:1])
@@ -1172,6 +1191,16 @@ class CollisionEngine:
                         & (stat_mins[:, 1] <= u1_row[:, 1:2])
                         & (u0_row[:, 2:3] <= stat_maxs[:, 2])
                         & (stat_mins[:, 2] <= u1_row[:, 2:3])
+                    )
+                elif margin_only:
+                    pad = clearance_margin_m
+                    row_ov = (
+                        ((u0_row[:, 0:1] - pad) <= stat_maxs[:, 0])
+                        & (stat_mins[:, 0] <= (u1_row[:, 0:1] + pad))
+                        & ((u0_row[:, 1:2] - pad) <= stat_maxs[:, 1])
+                        & (stat_mins[:, 1] <= (u1_row[:, 1:2] + pad))
+                        & ((u0_row[:, 2:3] - pad) <= stat_maxs[:, 2])
+                        & (stat_mins[:, 2] <= (u1_row[:, 2:3] + pad))
                     )
             elif not is_serial and has_parallel_ae:
                 self._set_group_transform("elevator", t_elev)
@@ -1181,8 +1210,12 @@ class CollisionEngine:
                 if is_serial:
                     ae_col, ae_dist, ae_pairs, ae_closest = arm_elev_cache[it]
                     if has_serial_as:
-                        need_clr = compute_clearance and not (ae_col or es_col)
-                        ub = float("inf")
+                        already_margin = margin_only and (
+                            (ae_dist is not None and ae_dist < clearance_margin_m)
+                            or (es_dist is not None and es_dist < clearance_margin_m)
+                        )
+                        need_clr = need_dist and not (ae_col or es_col or already_margin)
+                        ub = base_ub
                         if need_clr:
                             if ae_dist is not None and ae_dist < ub:
                                 ub = ae_dist
@@ -1203,8 +1236,10 @@ class CollisionEngine:
                                         arm_b1_0[it] + shift,
                                         stat_mins[cand_j],
                                         stat_maxs[cand_j],
-                                        compute_clearance=False,
+                                        compute_clearance=need_clr,
+                                        upper_bound_m=ub,
                                         b_indices=cand_j,
+                                        stop_on_below_ub=margin_only,
                                     )
                             else:
                                 # Union AABB distance filter first to shrink candidate static parts
@@ -1250,14 +1285,19 @@ class CollisionEngine:
                                 stat_maxs,
                                 compute_clearance=need_clr,
                                 upper_bound_m=ub,
+                                stop_on_below_ub=margin_only,
                             )
                     else:
                         as_col, as_dist, as_pairs, as_closest = False, None, [], None
                 else:
                     as_col, as_dist, as_pairs, as_closest = arm_static_1d_cache[it]
                     if has_parallel_ae:
-                        need_clr = compute_clearance and not (as_col or es_col)
-                        ub = float("inf")
+                        already_margin = margin_only and (
+                            (as_dist is not None and as_dist < clearance_margin_m)
+                            or (es_dist is not None and es_dist < clearance_margin_m)
+                        )
+                        need_clr = need_dist and not (as_col or es_col or already_margin)
+                        ub = base_ub
                         if need_clr:
                             if as_dist is not None and as_dist < ub:
                                 ub = as_dist
@@ -1273,6 +1313,7 @@ class CollisionEngine:
                             elev_b1_ix,
                             compute_clearance=need_clr,
                             upper_bound_m=ub,
+                            stop_on_below_ub=margin_only,
                         )
                     else:
                         ae_col, ae_dist, ae_pairs, ae_closest = False, None, [], None
@@ -1354,6 +1395,7 @@ class CollisionEngine:
                     thetas,
                     compute_clearance=compute_clearance,
                     clearance_margin_m=clearance_margin_m,
+                    check_margin_when_fast=check_margin_when_fast,
                     ignore_always_colliding_pairs=False,
                     workers=workers,
                     progress_callback=progress_callback,
@@ -1363,7 +1405,7 @@ class CollisionEngine:
                 return rerun
 
         if clearance_grid is not None and clearance_margin_m > 0.0:
-            margin_violation = (~collision_grid) & (clearance_grid < clearance_margin_m)
+            margin_violation = (~collision_grid) & np.isfinite(clearance_grid) & (clearance_grid < clearance_margin_m)
         else:
             margin_violation = np.zeros((nx, nt), dtype=bool)
 
@@ -1371,7 +1413,7 @@ class CollisionEngine:
             x_values_m=xs,
             theta_values_rad=thetas,
             collision_grid=collision_grid,
-            clearance_grid_m=clearance_grid,
+            clearance_grid_m=clearance_grid if compute_clearance else None,
             margin_violation_grid=margin_violation,
             clearance_margin_m=clearance_margin_m,
             colliding_pairs_grid=pairs_grid,
