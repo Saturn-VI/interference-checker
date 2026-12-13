@@ -79,6 +79,8 @@ class SweepJob:
     viewer_html_gz: bytes | None = None
     done_response_gz: bytes | None = None
     mate_meta: dict[str, Any] | None = None
+    # Live (nx, nt) int8 preview while sweeping: -1 pending, 0 safe, 1 collision, 2 margin.
+    live_grid: np.ndarray | None = None
 
 
 def _gzip_response(body_gz: bytes, mimetype: str) -> Response:
@@ -884,11 +886,24 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                     ignore_parts=cfg.collision.ignore_parts,
                 )
 
+                job.live_grid = np.full((len(q1_vals), len(q2_vals)), -1, dtype=np.int8)
                 job.status = "sweeping"
-                job.stage = f"Sweeping {len(q1_vals)}×{len(q2_vals)} poses..."
+                job.stage = f"Preparing {len(q1_vals)}×{len(q2_vals)} pose sweep..."
+                job.progress = 0.45
+
+                # Precompute phases run before any pose finishes; report them so the UI never stalls.
+                phase_labels = {
+                    "link2_link1": f"Checking {kin.joint2.name} vs. {kin.joint1.name} links at each {u2} step",
+                    "link2_static": f"Checking {kin.joint2.name} link vs. robot at each {u2} step",
+                    "link1_static": f"Checking {kin.joint1.name} link vs. robot at each {u1} step",
+                }
+
+                def _stage_prog(phase: str, done: int, total: int) -> None:
+                    job.progress = 0.45 + 0.08 * (done / max(1, total))
+                    job.stage = f"{phase_labels.get(phase, 'Precomputing')} ({done}/{total})..."
 
                 def _sw_prog(done: int, total: int) -> None:
-                    job.progress = 0.45 + 0.50 * (done / max(1, total))
+                    job.progress = 0.53 + 0.42 * (done / max(1, total))
                     job.stage = f"Sweeping poses ({done}/{total})..."
 
                 margin_m = length_to_meters(cfg.collision.clearance_margin, cfg.units.clearance)
@@ -902,7 +917,10 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                     ignore_always_colliding_pairs=cfg.collision.ignore_always_colliding_pairs,
                     workers=1,
                     progress_callback=_sw_prog,
+                    stage_callback=_stage_prog,
+                    live_grid=job.live_grid,
                 )
+                job.live_grid = None
 
                 job.stage = "Building 2D map & 3D visualizer..."
                 job.progress = 0.96
@@ -994,6 +1012,7 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                 job.stage = "Done"
                 job.status = "done"
             except Exception as exc:
+                job.live_grid = None
                 job.status = "error"
                 job.error = str(exc)
                 job.stage = "Failed"
@@ -1025,6 +1044,23 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
                 and job.mate_meta["joint1"]["feature_id"]
                 and job.mate_meta["joint2"]["feature_id"]
             )
+        live = job.live_grid
+        if live is not None and request.args.get("live") == "1":
+            # One ASCII char per cell ('0' pending, '1' safe, '2' collision, '3' margin), row-major by q1.
+            # Highly repetitive, so it gzips to a few KB even for 301x721 grids.
+            resp["live"] = {
+                "shape": [int(live.shape[0]), int(live.shape[1])],
+                "cells": (live + 49).astype(np.uint8).tobytes().decode("ascii"),
+            }
+            body = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+            if "gzip" in request.headers.get("Accept-Encoding", "").lower():
+                out = Response(gzip.compress(body, compresslevel=1), mimetype="application/json")
+                out.headers["Content-Encoding"] = "gzip"
+            else:
+                out = Response(body, mimetype="application/json")
+            out.headers["Vary"] = "Accept-Encoding"
+            out.headers["Cache-Control"] = "no-store"
+            return out
         return jsonify(resp)
 
     @app.get("/viewer/<job_id>")
@@ -1792,6 +1828,8 @@ _PANEL_HTML = r"""<!DOCTYPE html>
     <div id="progWrap" class="hidden">
       <div class="prog-track"><div id="progBar" class="prog-bar"></div></div>
       <div id="progText" class="hint">Starting…</div>
+      <canvas id="livePreview" class="hidden" aria-label="Live sweep preview"
+        style="display:block;width:100%;height:150px;margin-top:6px;border:1px solid #d9dee3;border-radius:3px;image-rendering:pixelated;background:#eef0f3;"></canvas>
     </div>
   </section>
 
@@ -2340,6 +2378,8 @@ document.getElementById("runBtn").addEventListener("click", async () => {
   document.getElementById("progWrap").classList.remove("hidden");
   document.getElementById("progBar").style.width = "4%";
   document.getElementById("progText").textContent = "Submitting sweep…";
+  document.getElementById("livePreview").classList.add("hidden");
+  livePreviewImg = null;
 
   try {
     const r = await fetch("/api/sweep", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
@@ -2359,9 +2399,36 @@ document.getElementById("runBtn").addEventListener("click", async () => {
   }
 });
 
+let livePreviewImg = null;
+
+// Paint the in-progress sweep (1px per cell, same orientation & palette as the final map).
+function drawLivePreview(live) {
+  const cv = document.getElementById("livePreview");
+  if (!live || !live.cells) return;
+  const nx = live.shape[0], nt = live.shape[1], cells = live.cells;
+  if (cells.length !== nx * nt) return;
+  if (cv.width !== nt || cv.height !== nx || !livePreviewImg) {
+    cv.width = nt; cv.height = nx;
+    livePreviewImg = cv.getContext("2d").createImageData(nt, nx);
+  }
+  const pix = new Uint32Array(livePreviewImg.data.buffer);
+  const isLE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const pack = (r, g, b) => isLE
+    ? ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0
+    : ((r << 24) | (g << 16) | (b << 8) | 255) >>> 0;
+  // '0' pending, '1' safe, '2' collision, '3' margin
+  const pal = [pack(238, 240, 243), pack(45, 164, 78), pack(207, 34, 46), pack(212, 167, 44)];
+  for (let ix = 0; ix < nx; ix++) {
+    const src = ix * nt, dst = (nx - 1 - ix) * nt;
+    for (let it = 0; it < nt; it++) pix[dst + it] = pal[(cells.charCodeAt(src + it) - 48) & 3];
+  }
+  cv.getContext("2d").putImageData(livePreviewImg, 0, 0);
+  cv.classList.remove("hidden");
+}
+
 async function pollJob(jobId) {
   try {
-    const r = await fetch(`/api/jobs/${jobId}`, { headers: authHeaders() });
+    const r = await fetch(`/api/jobs/${jobId}?live=1`, { headers: authHeaders() });
     const st = await r.json();
     if (r.status === 401) {
       document.getElementById("runBtn").disabled = false;
@@ -2371,8 +2438,10 @@ async function pollJob(jobId) {
     if (!r.ok) throw new Error(st.detail || "Polling failed");
     document.getElementById("progBar").style.width = `${Math.round(st.progress * 100)}%`;
     document.getElementById("progText").textContent = st.stage;
+    if (st.live) drawLivePreview(st.live);
 
     if (st.status === "done") {
+      document.getElementById("livePreview").classList.add("hidden");
       document.getElementById("runBtn").disabled = false;
       currentViewerUrl = st.viewer_url;
       document.getElementById("popoutBtn").disabled = false;
@@ -2381,10 +2450,11 @@ async function pollJob(jobId) {
     }
     if (st.status === "error") {
       document.getElementById("runBtn").disabled = false;
+      document.getElementById("livePreview").classList.add("hidden");
       showError(st.error || "Sweep failed");
       return;
     }
-    setTimeout(() => pollJob(jobId), 400);
+    setTimeout(() => pollJob(jobId), st.status === "sweeping" ? 250 : 400);
   } catch (e) {
     document.getElementById("runBtn").disabled = false;
     showError(e.message);

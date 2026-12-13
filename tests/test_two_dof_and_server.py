@@ -530,3 +530,29 @@ def test_assembly_definition_cache_microversion_and_identity() -> None:
     assert np_c.def_calls == 2
     assert len(srv._ASM_CACHE) <= srv._ASM_CACHE_MAX
     srv._ASM_CACHE.clear()
+
+
+def test_job_status_live_preview(tmp_path: Path) -> None:
+    import gzip as _gzip
+    import json as _json
+
+    import interference_checker.server as srv
+
+    app = create_app(cache_dir=str(tmp_path / "live_cache"))
+    client = app.test_client()
+    grid = np.array([[-1, 0, 1], [2, -1, 0]], dtype=np.int8)
+    srv._JOBS["livejob"] = srv.SweepJob(job_id="livejob", status="sweeping", progress=0.6, live_grid=grid)
+    try:
+        plain = client.get("/api/jobs/livejob").get_json()
+        assert "live" not in plain  # only sent on request
+
+        r = client.get("/api/jobs/livejob?live=1", headers={"Accept-Encoding": "gzip"})
+        assert r.headers.get("Content-Encoding") == "gzip"
+        body = _json.loads(_gzip.decompress(r.get_data()))
+        assert body["live"] == {"shape": [2, 3], "cells": "012301"}
+        assert body["status"] == "sweeping"
+
+        r2 = client.get("/api/jobs/livejob?live=1")
+        assert r2.get_json()["live"]["cells"] == "012301"
+    finally:
+        srv._JOBS.pop("livejob", None)

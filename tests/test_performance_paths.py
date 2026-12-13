@@ -431,3 +431,45 @@ def test_gzip_job_endpoints(tmp_path: Path) -> None:
         assert rv_plain.get_data() == b"<html><body>viewer</body></html>"
     finally:
         srv._JOBS.pop("gzjob", None)
+
+
+# ---------------------------------------------------------------------------
+# Progress hooks: precompute stage reporting + live preview grid
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("key", list(_KINEMATICS))
+@pytest.mark.parametrize("mode", ["binary", "margin", "exact"])
+def test_live_grid_and_stage_callback_match_final_result(key: str, mode: str) -> None:
+    kin, q1s, q2s = _KINEMATICS[key]
+    kw = {
+        "binary": dict(compute_clearance=False),
+        "margin": dict(compute_clearance=False, clearance_margin_m=_MARGIN_M, check_margin_when_fast=True),
+        "exact": dict(compute_clearance=True, clearance_margin_m=_MARGIN_M),
+    }[mode]
+    stages: list[tuple[str, int, int]] = []
+    progress: list[tuple[int, int]] = []
+    live = np.full((len(q1s), len(q2s)), 7, dtype=np.int8)
+    res = _engine(kin).sweep(
+        q1s,
+        q2s,
+        workers=1,
+        ignore_always_colliding_pairs=True,
+        progress_callback=lambda d, t: progress.append((d, t)),
+        stage_callback=lambda ph, d, t: stages.append((ph, d, t)),
+        live_grid=live,
+        **kw,
+    )
+    expected = np.where(res.collision_grid, 1, np.where(res.margin_violation_grid, 2, 0))
+    assert np.array_equal(live, expected)
+    assert progress and progress[-1][0] == progress[-1][1] == res.total_poses
+
+    # Every precompute phase reports monotonically up to its total, before poses are reported.
+    by_phase: dict[str, list[tuple[int, int]]] = {}
+    for ph, d, t in stages:
+        by_phase.setdefault(ph, []).append((d, t))
+    assert by_phase, "expected at least one precompute phase"
+    expected_phases = {"link2_link1", "link1_static"} if kin.topology == "serial" else {"link2_static", "link1_static"}
+    assert set(by_phase) == expected_phases
+    for seq in by_phase.values():
+        assert [d for d, _ in seq] == list(range(1, seq[0][1] + 1))

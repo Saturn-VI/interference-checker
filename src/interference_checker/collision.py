@@ -1364,23 +1364,31 @@ class CollisionEngine:
         n_workers: int,
         *,
         parallelize: bool,
+        report: Callable[[int, int], None] | None = None,
     ) -> list[tuple[bool, float | None, list[tuple[str, str]], tuple[str, str] | None]]:
+        out: list[tuple[bool, float | None, list[tuple[str, str]], tuple[str, str] | None]] = []
         if parallelize and n_workers > 1 and n_items >= 48 and os.name == "posix":
             global _FORK_ROW_FN
             _FORK_ROW_FN = eval_fn
             ctx = multiprocessing.get_context("fork")
             try:
                 with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
-                    return list(
-                        pool.map(
-                            _fork_eval_row_worker,
-                            range(n_items),
-                            chunksize=max(1, n_items // (n_workers * 4)),
-                        )
-                    )
+                    for res in pool.map(
+                        _fork_eval_row_worker,
+                        range(n_items),
+                        chunksize=max(1, n_items // (n_workers * 4)),
+                    ):
+                        out.append(res)
+                        if report is not None:
+                            report(len(out), n_items)
+                return out
             finally:
                 _FORK_ROW_FN = None
-        return [eval_fn(i) for i in range(n_items)]
+        for i in range(n_items):
+            out.append(eval_fn(i))
+            if report is not None:
+                report(i + 1, n_items)
+        return out
 
     def _find_always_within_margin_1d(
         self,
@@ -1532,6 +1540,8 @@ class CollisionEngine:
         ignore_always_colliding_pairs: bool = False,
         workers: int | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
+        stage_callback: Callable[[str, int, int], None] | None = None,
+        live_grid: np.ndarray | None = None,
         _filter_always_margin: bool = True,
     ) -> SweepResult:
         """Sweep a 2D (q1, q2) grid for any serial or parallel 2-DOF mechanism.
@@ -1546,6 +1556,14 @@ class CollisionEngine:
           * `link1 vs static` depends only on `q1` (N1 evaluations).
           * `link2 vs static` depends only on `q2` (N2 evaluations).
           * `link2 vs link1` depends on `(q1, q2)` (parallelized across q1 rows).
+
+        Progress hooks (all optional, safe to call from another thread's perspective):
+        - `progress_callback(done_poses, total_poses)` while the 2D grid is evaluated.
+        - `stage_callback(phase, done, total)` during the 1D precompute phases that run
+          before any pose is reported (`phase` in `"link2_link1"`, `"link2_static"`,
+          `"link1_static"`).
+        - `live_grid`: an `(nx, nt)` int8 array filled in as rows/columns finish
+          (-1 = pending, 0 = safe, 1 = collision, 2 = within margin) for live previews.
         """
         t0 = time.perf_counter()
         xs = np.asarray(x_values_m, dtype=np.float64)
@@ -1561,6 +1579,11 @@ class CollisionEngine:
         )
         need_dist = compute_clearance or margin_only
         base_ub = clearance_margin_m if margin_only else float("inf")
+
+        def _phase_reporter(phase: str) -> Callable[[int, int], None] | None:
+            if stage_callback is None:
+                return None
+            return lambda done_i, total_i: stage_callback(phase, done_i, total_i)
 
         use_angle_major = is_serial and self.check_arm_vs_static and is_j1_prismatic
         par_dim = nt if (use_angle_major and len(self._local_corners["arm"]) > 0 and len(self._world_mins["static"]) > 0) else nx
@@ -1703,6 +1726,8 @@ class CollisionEngine:
                     ignore_always_colliding_pairs=ignore_always_colliding_pairs,
                     workers=workers,
                     progress_callback=progress_callback,
+                    stage_callback=stage_callback,
+                    live_grid=live_grid,
                     _filter_always_margin=False,
                 )
                 rerun.elapsed_seconds = time.perf_counter() - t0
@@ -1743,7 +1768,8 @@ class CollisionEngine:
                     )
 
                 arm_elev_cache = self._run_1d_eval(
-                    _eval_ae, nt, n_workers_1d, parallelize=(need_dist and nt >= 48)
+                    _eval_ae, nt, n_workers_1d, parallelize=(need_dist and nt >= 48),
+                    report=_phase_reporter("link2_link1"),
                 )
                 if ignore_always_colliding_pairs and nt > 1:
                     ae_counts: Counter[tuple[str, str]] = Counter()
@@ -1762,6 +1788,8 @@ class CollisionEngine:
                             ignore_always_colliding_pairs=True,
                             workers=workers,
                             progress_callback=progress_callback,
+                            stage_callback=stage_callback,
+                            live_grid=live_grid,
                             _filter_always_margin=False,
                         )
                         rerun.ignored_always_colliding_pairs = sorted(
@@ -1802,7 +1830,8 @@ class CollisionEngine:
                     )
 
                 arm_static_1d_cache = self._run_1d_eval(
-                    _eval_as_1d, nt, n_workers_1d, parallelize=(need_dist and nt >= 48)
+                    _eval_as_1d, nt, n_workers_1d, parallelize=(need_dist and nt >= 48),
+                    report=_phase_reporter("link2_static"),
                 )
             else:
                 arm_static_1d_cache = [(False, None, [], None)] * nt
@@ -1844,7 +1873,8 @@ class CollisionEngine:
                 )
 
             elev_static_cache = self._run_1d_eval(
-                _eval_es, nx, n_workers_1d, parallelize=(need_dist and nx >= 48)
+                _eval_es, nx, n_workers_1d, parallelize=(need_dist and nx >= 48),
+                report=_phase_reporter("link1_static"),
             )
         else:
             elev_static_cache = [(False, None, [], None)] * nx
@@ -1972,6 +2002,16 @@ class CollisionEngine:
             if need_dist
             else None
         )
+
+        if live_grid is not None:
+            live_grid.fill(-1)  # also resets the preview when an internal re-run starts over
+
+        def _live_values(v_col: np.ndarray, v_clr: np.ndarray | None) -> np.ndarray:
+            vals = v_col.astype(np.int8)
+            if v_clr is not None and clearance_margin_m > 0.0:
+                with np.errstate(invalid="ignore"):
+                    vals[(~v_col) & (v_clr < clearance_margin_m)] = 2
+            return vals
 
         es_has_any_pairs = any(bool(r[2]) for r in elev_static_cache)
         sh_min = shifts.min(axis=0) if nx > 0 else np.zeros(3, dtype=np.float64)
@@ -2526,6 +2566,8 @@ class CollisionEngine:
                     val = c_closest[ix]
                     if val is not None:
                         closest_grid[ix][it] = val
+            if live_grid is not None:
+                live_grid[:, it] = _live_values(c_col, c_clr)
             done += nx
             if progress_callback is not None:
                 progress_callback(done, total)
@@ -2547,6 +2589,8 @@ class CollisionEngine:
             for plist in r_pairs:
                 for pair in set(plist):
                     pair_counts[pair] += 1
+            if live_grid is not None:
+                live_grid[ix] = _live_values(r_col, r_clr)
             done += nt
             if progress_callback is not None:
                 progress_callback(done, total)
@@ -2597,6 +2641,8 @@ class CollisionEngine:
                     ignore_always_colliding_pairs=False,
                     workers=workers,
                     progress_callback=progress_callback,
+                    stage_callback=stage_callback,
+                    live_grid=live_grid,
                     _filter_always_margin=False,
                 )
                 rerun.ignored_always_colliding_pairs = ignored_always
