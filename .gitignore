@@ -8,3 +8,4 @@ build/
 .onshape_cache/
 output/
 .env
+.env.old
