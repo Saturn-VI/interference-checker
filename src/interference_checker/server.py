@@ -1074,7 +1074,12 @@ def create_app(*, cache_dir: str | None = None) -> Flask:
             # One ASCII char per cell ('0' pending, '1' safe, '2' collision, '3' margin), row-major by q1.
             # Highly repetitive, so it gzips to a few KB even for 301x721 grids.
             ex = job.live_exclude
-            shown = np.where(ex, np.int8(1), live) if ex is not None and ex.shape == live.shape else live
+            # Excluded cells turn red as the scan reaches them (not up front).
+            shown = (
+                np.where(ex & (live >= 0), np.int8(1), live)
+                if ex is not None and ex.shape == live.shape
+                else live
+            )
             resp["live"] = {
                 "shape": [int(live.shape[0]), int(live.shape[1])],
                 "cells": (shown + 49).astype(np.uint8).tobytes().decode("ascii"),
@@ -2443,7 +2448,7 @@ function setMapLive(on) {
 }
 
 // Paint the in-progress sweep straight into the final map canvas (same frame, axes & palette).
-function drawLiveMap(live, progress) {
+function drawLiveMap(live) {
   if (!live || !live.cells) return;
   if (live.meta) {
     LIVE = { ...live.meta, units: { x: live.meta.axes.q1_unit, theta: live.meta.axes.q2_unit } };
@@ -2465,7 +2470,10 @@ function drawLiveMap(live, progress) {
     document.getElementById("axisIntervalLine").textContent =
       `Y: ${ax.q1_label} (Δ=${fmtStep(q1Step)} ${ax.q1_unit}${ax.q1_wrap ? ", wrap" : ""}) · ` +
       `X: ${ax.q2_label} (Δ=${fmtStep(q2Step)} ${ax.q2_unit}${ax.q2_wrap ? ", wrap" : ""})`;
-    document.getElementById("poseLine").textContent = "Sweep in progress — the map fills in as poses finish.";
+    document.getElementById("poseLine").textContent = "\u00a0";
+    const ms = document.getElementById("mapStats");
+    if (!ms.textContent) ms.textContent = "0% safe";  // keep the header row's height while hidden
+    ms.style.visibility = "hidden";
     setMapLive(true);
   }
   if (!heatmapOffscreen || heatmapOffscreen.width !== nt || heatmapOffscreen.height !== nx || !liveImg) {
@@ -2476,19 +2484,11 @@ function drawLiveMap(live, progress) {
   const pix = new Uint32Array(liveImg.data.buffer);
   // '0' pending, '1' safe, '2' collision (incl. excluded ranges), '3' margin
   const pal = [packRGB(238, 240, 243), packRGB(45, 164, 78), packRGB(207, 34, 46), packRGB(212, 167, 44)];
-  let doneCells = 0;
   for (let ix = 0; ix < nx; ix++) {
     const src = ix * nt, dst = (nx - 1 - ix) * nt;
-    for (let it = 0; it < nt; it++) {
-      const v = (cells.charCodeAt(src + it) - 48) & 3;
-      if (v) doneCells++;
-      pix[dst + it] = pal[v];
-    }
+    for (let it = 0; it < nt; it++) pix[dst + it] = pal[(cells.charCodeAt(src + it) - 48) & 3];
   }
   heatmapOffscreen.getContext("2d").putImageData(liveImg, 0, 0);
-  const stats = document.getElementById("mapStats");
-  stats.textContent = `Sweeping… ${Math.round(100 * (progress != null ? progress : doneCells / (nx * nt)))}%`;
-  stats.classList.remove("ok");
   renderPanelMap();
 }
 
@@ -2497,7 +2497,7 @@ function endLiveMap() {
   if (LIVE) {
     LIVE = null;
     setMapLive(false);
-    document.getElementById("mapStats").classList.add("ok");
+    document.getElementById("mapStats").style.visibility = "";
     if (!DATA) document.getElementById("mapCard").classList.add("hidden");
   }
 }
@@ -2514,12 +2514,11 @@ async function pollJob(jobId) {
     if (!r.ok) throw new Error(st.detail || "Polling failed");
     document.getElementById("progBar").style.width = `${Math.round(st.progress * 100)}%`;
     document.getElementById("progText").textContent = st.stage;
-    // Job progress 0.45..0.95 spans precompute + pose sweep; excluded cells must not inflate it.
-    if (st.live) drawLiveMap(st.live, Math.min(1, Math.max(0, (st.progress - 0.45) / 0.50)));
+    if (st.live) drawLiveMap(st.live);
 
     if (st.status === "done") {
       LIVE = null; liveImg = null; setMapLive(false);
-      document.getElementById("mapStats").classList.add("ok");
+      document.getElementById("mapStats").style.visibility = "";
       document.getElementById("runBtn").disabled = false;
       currentViewerUrl = st.viewer_url;
       document.getElementById("popoutBtn").disabled = false;

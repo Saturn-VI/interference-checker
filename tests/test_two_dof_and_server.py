@@ -559,13 +559,14 @@ def test_job_status_live_preview(tmp_path: Path) -> None:
 
 
 def test_live_preview_shows_excluded_ranges_and_axis_meta(tmp_path: Path) -> None:
-    """Excluded cells appear as collisions in the live grid from the first poll, and `meta=1` returns
+    """Excluded cells turn red in the live grid only once the scan reaches them, and `meta=1` returns
     axis values/labels matching the final payload so the panel can draw in the final map's frame."""
     import interference_checker.server as srv
 
     app = create_app(cache_dir=str(tmp_path / "live_ex_cache"))
     client = app.test_client()
     grid = np.full((2, 3), -1, dtype=np.int8)
+    grid[1, 0] = 0
     grid[1, 1] = 0
     ex = np.zeros((2, 3), dtype=bool)
     ex[:, 0] = True
@@ -575,21 +576,24 @@ def test_live_preview_shows_excluded_ranges_and_axis_meta(tmp_path: Path) -> Non
     )
     try:
         body = client.get("/api/jobs/exjob?live=1").get_json()
-        assert body["live"]["cells"] == "200" + "210"
+        assert body["live"]["cells"] == "000" + "210"  # pending excluded cell stays pending
         assert "meta" not in body["live"]
         assert client.get("/api/jobs/exjob?live=1&meta=1").get_json()["live"]["meta"] == meta
     finally:
         srv._JOBS.pop("exjob", None)
 
-    # End to end: the excluded rows/cols are already marked before any pose is swept.
+    # End to end: nothing is shown before the scan starts; excluded cells are red once scanned.
     asm, mvs = _sample_assembly_payload()
-    seen: list[str] = []
+    seen: list[dict] = []
     orig_sweep = CollisionEngine.sweep
 
     def spy_sweep(self, *a, **kw):
         job = next(j for j in srv._JOBS.values() if j.live_grid is kw.get("live_grid"))
-        seen.append(client.get(f"/api/jobs/{job.job_id}?live=1&meta=1").get_json()["live"])
-        return orig_sweep(self, *a, **kw)
+        url = f"/api/jobs/{job.job_id}?live=1&meta=1"
+        seen.append(client.get(url).get_json()["live"])
+        res = orig_sweep(self, *a, **kw)
+        seen.append(client.get(url).get_json()["live"])
+        return res
 
     with patch("interference_checker.server._make_onshape_client", return_value=_BatchedFakeOnshapeClient(asm, mvs)), \
             patch.object(CollisionEngine, "sweep", spy_sweep):
@@ -612,13 +616,14 @@ def test_live_preview_shows_excluded_ranges_and_axis_meta(tmp_path: Path) -> Non
                 break
             time.sleep(0.05)
     assert final is not None and final["status"] == "done", final
-    live = seen[0]
+    assert set(seen[0]["cells"]) == {"0"}  # nothing pre-painted
+    live = seen[1]
     assert live["shape"] == [6, 13]
     rows = [live["cells"][i * 13:(i + 1) * 13] for i in range(6)]
     assert rows[4] == rows[5] == "2" * 13
     for row in rows[:4]:
         assert row[0] == row[1] == row[11] == row[12] == "2"
-        assert set(row[2:11]) == {"0"}
+        assert "0" not in row  # every cell scanned
     p = final["payload"]
     assert live["meta"]["x_values"] == p["x_values"]
     assert live["meta"]["theta_values"] == p["theta_values"]
